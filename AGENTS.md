@@ -34,4 +34,6 @@ Référence : `docs/TESS_Cahier_des_charges_v3.pdf` (texte : `docs/cahier_v3.txt
   (estimation). Court et factuel.
 
 ## Git
-- Commits sur ta branche `agent/<code>/<ticket>` uniquement. **Jamais de fusion sur `main`** : seul D3 fusionne.
+- D3 crée pour toi un worktree déjà placé sur ta branche `agent/<code>/<ticket>`. Le bac à sable Codex ne peut pas écrire
+  dans `.git` : **ne lance aucune commande git qui écrit** (checkout, commit, branch…). Laisse tes changements dans le
+  worktree ; D3 les committe sur ta branche après vérification. **Jamais de fusion sur `main`** : seul D3 fusionne.
