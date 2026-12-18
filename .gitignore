@@ -2,3 +2,4 @@
 *.pdb
 /captures/
 /bench-out/
+/.claude/worktrees/
