@@ -1,0 +1,734 @@
+TESS — Cahier des charges moteur v3.0
+Document de référence pour les agents de développement (Claude, Codex). Remplace la spécification v2.0 du
+18/12/2026. Langue des échanges et de la doc : français. Identifiants de code : anglais. Document vivant : les
+architectes du studio peuvent le faire évoluer par RFC pour obtenir une meilleure image ou de meilleures
+performances (voir 11.8). Règle d'or : en cas de doute, choisir ce qui rend l'image plus belle depuis
+l'orbite, puis mesurer son coût.
+0. Résumé en 10 lignes
+1. TESS est un moteur de rendu planétaire écrit de zéro (aucun moteur existant : ni Unreal, ni Unity, ni
+Godot, ni Bevy).
+2. Premier produit : un démonstrateur interactif où l'on regarde une planète tourner en temps réel, de jour
+comme de nuit.
+3. Style : mignon par les formes, spectaculaire par la lumière. Ce n'est pas un dessin animé : c'est un petit
+monde miniature, doux et attachant, rendu avec une atmosphère, des nuages volumétriques, des ombres
+et des crépuscules de niveau film, d'une qualité rarement vue en temps réel.
+4. Chaque planète est entièrement procédurale et reproductible à partir d'une seed (graine).
+5. Technique : Rust + wgpu + WGSL, Windows d'abord.
+6. Cible : 60 FPS en 1440p sur le GPU de référence (RTX 3090) avec le preset « Haut ».
+7. Les vues Système et Galaxie n'existent que comme modèle de données (IDs, coordonnées), sans rendu.
+8. Aucun gameplay avant la décision Go/No-Go (jalon P7).
+9. Chaque agent travaille dans son dossier, sur sa branche, avec des tests et une capture reproductible.
+10. Le juge final de la qualité visuelle est le propriétaire du projet. L'image d'illustration n'est qu'un point de
+départ : le résultat final doit être bien plus impressionnant.
+
+=====PAGE=====
+1. Intention visuelle (à lire avant toute ligne de shader)
+1.1 Image d'illustration (point de départ, pas objectif)
+Important : cette image illustre seulement l'intention (le ton mignon, la douceur des formes, la palette). Elle
+n'est ni une cible ni un plafond. Le résultat final doit la dépasser très largement : plus de profondeur, de
+volume, de lumière, de détail et de vie. Si un rendu TESS ressemble simplement à cette image, il n'est pas
+encore assez bon. Aucun agent ne doit chercher à la reproduire au pixel près.
+Ce qu'on en retient : petite planète vue de l'orbite, continents vert tendre en relief doux et arrondi, bord des côtes
+légèrement surélevé et clair (effet « biscuit »), fleuves larges et sinueux bleu clair, océans turquoise lumineux plus
+clairs près des côtes, nuages cumulus cotonneux en couronne autour du limbe, atmosphère bleutée fine, lumière
+chaude et enveloppante, une petite ville dorée en blocs visible au sol, fond spatial bleu nuit étoilé.
+1.2 Ce qui doit rendre le résultat bien supérieur à l'illustration (l'effet « waouh »)
+Élément Exigence
+Rotation en temps
+réel
+La planète tourne sur son axe incliné ; le jour et la nuit défilent sans coupure.
+Cycle jour/nuit Terminateur doux, bande de crépuscule orangée-rose, face nocturne bleu profond éclairée par la lueur
+des étoiles, l'airglow et les lumières des villes.
+Nuages
+volumétriques
+Vrais volumes 3D ray-marchés, qui projettent leur ombre au sol, se colorent au crépuscule, s'animent et
+se déforment lentement.
+Rayons solaires Rayons visibles qui passent entre les nuages près du terminateur et en contre-jour.
+Ombres Ombres des nuages sur le sol et l'océan, ombrage du relief, auto-ombrage des nuages.
+
+=====PAGE=====
+Élément Exigence
+Atmosphère Diffusion physique (ciel bleu, coucher orange), halo du limbe, perspective aérienne sur le sol.
+Océan Reflet du soleil (glint), dégradé de profondeur, écume animée sur les côtes.
+Civilisation Entièrement paramétrable : absente, quelques villages, ou planète-ville totale. Blocs dorés le jour,
+constellations de lumières chaudes la nuit. Peut naître et grandir en direct (voir 6.6).
+Ambiance spatiale Champ d'étoiles, disque solaire avec bloom. Lunes : prévues après le démonstrateur.
+1.3 Règles de style (non négociables)
+Mignon, pas cartoon : l'impression recherchée est celle d'un monde miniature précieux, comme une
+maquette vivante qu'on aurait envie de tenir dans la main. Pas de dessin animé, pas de cel-shading, pas
+d'aplats.
+Formes : relief arrondi et doux, aucune arête vive, côtes lisses à grande échelle avec un léger bourrelet clair,
+nuages en « chou-fleur » rebondis, proportions légèrement exagérées pour rester lisibles depuis l'orbite.
+Matières : crédibles et tactiles (velours de l'herbe vue de loin, eau translucide, nuages denses et lumineux
+de l'intérieur). Diffusion sous-surface douce là où elle embellit.
+Lumière de pointe : HDR linéaire, diffusion atmosphérique physique, conservation d'énergie, ombres
+volumétriques. C'est la lumière qui doit provoquer l'effet « waouh ». On stylise formes et couleurs, jamais
+la cohérence de la lumière.
+Palette : saturée mais douce ; noirs jamais bouchés ; ombres teintées (bleu/violet), jamais grises.
+Interdits : contour noir, cel-shading, aplats de couleur, halo uniforme autour de la planète, filtre radial 2D
+pour les rayons, bruit visible, scintillement, textures satellites plaquées.
+1.4 Principe fondateur : chaque planète est un cadeau
+Chaque planète générée doit donner envie de la regarder, quelle que soit la seed. Ce n'est pas un souhait, c'est
+une exigence de conception : - Garde-fous esthétiques : chaque paramètre a une plage « belle » ; le générateur
+refuse ou corrige les combinaisons laides (planète entièrement grise, couverture nuageuse qui cache tout en
+permanence, palette discordante, contraste nul, atmosphère opaque sans lecture du sol). - Harmonie de couleurs
+: palettes construites par règles d'harmonie (teintes complémentaires ou analogues entre terres, eaux, atmosphère
+et nuages), jamais par tirage indépendant. - Toujours un point d'intérêt : au moins un élément mémorable par
+planète (une tempête spirale, une ville lumineuse, un archipel turquoise, une calotte scintillante, un crépuscule
+d'une couleur rare…). - Angle de présentation : le moteur calcule automatiquement un « angle héros » (soleil
+rasant sur le point d'intérêt, limbe visible) utilisé par défaut à l'ouverture. - Révélation : à l'ouverture d'une
+planète, courte séquence d'arrivée (≈ 6 s, désactivable) : approche depuis l'espace, lever de soleil sur le limbe,
+nuages qui s'écartent sur le point d'intérêt. - Score de beauté automatique (aide, pas juge) : contraste, diversité
+de teintes, lisibilité des côtes, part de ciel dégagé. Sous un seuil, la seed est retouchée par les garde-fous avant
+affichage.
+2. Périmètre
+2.1 Dans le démonstrateur (phase 1)
+Caméra orbitale libre : rotation, zoom continu de « planète entière » jusqu'à ~5 km d'altitude, inertie douce.
+Temps : vitesse de rotation réglable, pause, saut à une heure précise.
+Soleil : direction, intensité, température de couleur réglables ; exposition auto/manuelle.
+Génération par seed + famille de planète + paramètres artistiques.
+Presets qualité ; captures image et vidéo ; statistiques CPU/GPU à l'écran.
+
+=====PAGE=====
+2.2 Hors périmètre (phase 1)
+Gameplay, économie, éditeur généraliste, moteur physique, réseau, son, transition continue galaxie → sol,
+plateformes autres que Windows.
+3. Décisions techniques arrêtées
+Sujet Décision
+Langage Rust stable (édition 2021), workspace Cargo.
+GPU wgpu (back-end Vulkan et DX12), shaders WGSL. Compute shaders obligatoires.
+Fenêtre / entrées winit.
+Maths glam (f32 GPU, f64 CPU).
+Outils / UI de debug egui.
+Profilage requêtes de timestamps GPU par passe + tracy côté CPU.
+Dépendances
+autorisées
+Celles ci-dessus + utilitaires (serde, ron/toml, image, rayon, anyhow/thiserror, log/tracing,
+bytemuck). Toute autre dépendance : ADR.
+Interdit Moteurs de jeu, frameworks de rendu complets, assets 3D tiers, textures de planètes réelles.
+Plateforme Windows 10/11 x64.
+Résolution de test 2560×1440.
+GPU de référence NVIDIA RTX 3090 (24 Go, machine du propriétaire). GPU minimum : RTX 3060 / RX 6600 (preset «
+Moyen », 30 FPS).
+Ray tracing matériel Facultatif, derrière un drapeau de fonctionnalité, jamais requis.
+Précision Positions CPU en f64 ; GPU en f32 relatif à la caméra (camera-relative rendering).
+Déterminisme Toute génération est une fonction pure de (seed, descripteur, version). Hash PCG/xxhash, jamais
+rand non seedé.
+
+=====PAGE=====
+4. Architecture
+4.1 Arborescence du dépôt
+tess/
+  engine/core        boucle, horloge, tâches, config, logs, rapports de plantage
+  engine/gpu         RHI : device, buffers, textures, pipelines, timestamps
+  engine/render      render graph, FrameContext, ressources temporaires
+  engine/world       repères, IDs, coordonnées f64, caméra, LOD, visibilité
+  engine/planet      générateur : tectonique, relief, érosion, hydrologie, biomes, tuiles
+  engine/atmosphere  LUTs de diffusion, ciel, perspective aérienne, rayons
+  engine/clouds      champ de densité, ray marching, ombres de nuages
+  engine/weather     climat dynamique, carte météo, pluie, éclairs, brume, poussière
+  engine/beauty      garde-fous esthétiques, harmonie de palettes, score de beauté, angle héros
+  engine/ocean       surface, BRDF eau, écume, rivages
+  engine/lighting    soleil, lumière nocturne, lumières de nuit, ombres, ambiance (SH)
+  engine/civ         civilisations : simulation d'occupation, bâtiments, lumières de nuit
+  engine/post        TAA, bloom, exposition, tone mapping, étalonnage
+  engine/space       étoiles, fond spatial, données Système/Galaxie (sans rendu)
+  tools/viewer       démonstrateur + UI egui
+  tools/benchmark    scènes fixes, rapport JSON
+  tools/capture      capture déterministe image/vidéo, comparaison
+  tests/             tests d'intégration et images de référence
+  docs/adr           décisions (ADR-NNN-titre.md)
+  docs/contracts     contrats d'interface versionnés
+  assets/reference   images de référence artistiques
+4.2 Contrats structurants (forme définitive à acter par ADR-003)
+struct PlanetDescriptor {      // versionné, sérialisé en RON
+    version: u32, id: PlanetId, seed: u64,
+    family: PlanetFamily,      // Archipel | Oceanique | Temperee | Aride | Froide
+    radius_km: f64, axial_tilt_deg: f32, day_length_s: f32,
+    sea_level: f32, water_fraction: f32, mountain_amount: f32,
+    climate: ClimateParams, atmosphere: AtmosphereParams,
+    clouds: CloudParams, weather: WeatherParams, ocean: OceanParams,
+    civilization: Option<CivParams>, // None = planète vierge (voir 6.6)
+    art: ArtParams,            // palette, douceur, arrondi, largeur plages…
+    star: StarLight,
+}
+struct FrameContext { time: f64, dt: f32, frame_index: u64, camera: CameraState,
+                      sun: StarLight, exposure: ExposureMode, resolution: UVec2,
+                      quality: QualityPreset, jitter: Vec2, prev_view_proj: Mat4 }
+trait PlanetSurfaceProvider { fn request_tile(&mut self, key: TileKey) -> TileHandle;
+                              fn height_at(&self, dir: DVec3) -> f64; /* biome, côte… */ }
+trait RenderFeature { fn declare(&self, g: &mut GraphBuilder); fn execute(&self, ctx: &PassContext); }
+API publique du moteur (pour une application externe) : create_planet(PlanetDescriptor) -> PlanetHandle,
+set_camera(CameraState), set_star(StarLight), set_time(f64), render_frame(), capture(CaptureRequest) -> Image,
+metrics() -> FrameMetrics. Civilisations : set_civilization(PlanetHandle, Option<CivParams>),
+spawn_settlement(PlanetHandle, SettlementSeed) -> SettlementId, set_settlement_params(SettlementId,
+SettlementParams), remove_settlement(SettlementId), set_civ_time_scale(f32). Aucune règle de gameplay dans
+le moteur : il expose des paramètres et des événements, le jeu décide.
+
+=====PAGE=====
+4.3 Paramètres physiques vs artistiques
+Deux structures séparées. ArtParams ne modifie que formes, couleurs et courbes ; il ne désactive jamais la
+conservation d'énergie. Les presets qualité (Bas, Moyen, Haut, Ultra, Cinéma) sont indépendants des presets
+esthétiques.
+5. Pipeline de rendu (ordre par image)
+# Passe Résolution Budget GPU (réf., preset Haut)
+1 Mise à jour LOD, streaming de tuiles (compute) — 0,5 ms
+2 LUTs atmosphère (uniquement si soleil/paramètres
+changent)
+petites 0,2 ms amorti
+3 Carte d'ombre des nuages (vue du soleil) 1024² 0,6 ms
+4 G-buffer terrain + océan + civilisations pleine 2,5 ms (+1 ms max à 100 % de
+couverture)
+5 Ombres du relief + occlusion ambiante pleine / ½ 1,0 ms
+6 Éclairage différé (soleil, lumière nocturne, lumières de nuit,
+SH ciel)
+pleine 1,2 ms
+7 Nuages volumétriques ray-marchés + reprojection ¼ (½ en
+Ultra)
+3,5 ms
+8 Atmosphère : ciel, limbe, perspective aérienne, rayons pleine /
+froxels
+1,5 ms
+9 Composition HDR (étoiles, soleil, planète, nuages) pleine 0,3 ms
+10 TAA (ou upscaling temporel) pleine 0,8 ms
+11 Bloom physique, exposition auto, tone mapping, étalonnage
+LUT
+pleine 0,8 ms
+12 UI debug, capture — 0,3 ms
+Total cible ≤ 13,2 ms (marge jusqu'à 16,6 ms)
+Tout dépassement de budget de plus de 20 % sur une passe = ticket de performance obligatoire.
+6. Spécification par module
+6.1 Planète procédurale (engine/planet)
+Géométrie - Cube-sphère (cube normalisé, projection à aire quasi égale), 6 faces, quadtree par face. - LOD de
+type CDLOD : morphing des sommets entre niveaux, aucune fissure, aucun popping visible. Tuiles de 65×65
+sommets. - Données de base générées sur GPU (compute) dans des cubemaps : altitude R32F 6×2048² minimum
+(preset Haut), puis détail procédural à la volée pour les niveaux fins.
+Génération (ordre strict, déterministe) 1. Plaques tectoniques : 8 à 20 cellules de Voronoï sphériques, vitesses
+aléatoires, type océanique/continental. 2. Relief primaire : collisions de plaques → chaînes de montagnes ;
+divergences → dorsales et rifts ; masses continentales en bruit basse fréquence (fBm + domain warping) contraint
+par water_fraction. 3. Érosion hydraulique (gouttelettes sur GPU, ≥ 200 000 itérations) puis thermique, au
+moment de la génération uniquement. 4. Hydrologie : remplissage des cuvettes, accumulation de flux,
+
+=====PAGE=====
+extraction de fleuves (largeur ∝  flux), lacs. 5. Climat : température (latitude, altitude, inclinaison axiale), humidité
+(distance à la mer, vents dominants simplifiés) → biomes (Whittaker simplifié). 6. Stylisation (l'étape qui donne le
+look) : remappage d'altitude en courbes douces, arrondi des sommets, plateaux légers, bourrelet clair le long des
+côtes, élargissement des fleuves, côtes lissées par filtrage à grande échelle. Tout réglable par ArtParams. 7. Champs
+d'habitabilité exportés vers engine/civ (attractivité : côtes, fleuves, plaines, climat, pente). Le placement des villes
+n'est pas fait ici (voir 6.6).
+Familles : Archipel (îles nombreuses, récifs), Océanique (continents rares), Tempérée (proche de l'illustration),
+Aride (plateaux, dunes stylisées, poussière), Froide (calottes, mers gelées). Chaque famille = un jeu de plages de
+paramètres, pas un code séparé.
+Matériaux : couleur par biome × pente × altitude × humidité, mélange doux (pas de transitions nettes) ; micro-
+variation de teinte par bruit ; neige au-dessus d'une altitude dépendante de la latitude.
+Données réelles : MNT/bathymétrie publics (ETOPO, GEBCO, NASA/USGS) servent uniquement à calibrer des
+statistiques (hypsométrie, pentes, sinuosité). Registre de licences obligatoire dans docs/data_sources.md. Aucun
+plaquage de données réelles.
+6.2 Atmosphère (engine/atmosphere)
+Modèle : Hillaire 2020 (« A Scalable and Production Ready Sky and Atmosphere Rendering Technique »).
+LUTs : transmittance 256×64, diffusion multiple 32×32, vue du ciel 192×108, perspective aérienne en froxels
+32×32×32.
+Rayleigh + Mie + absorption ozone ; paramètres par planète (épaisseur, couleur dominante, densité de
+brume).
+Depuis l'espace : ray march de la coquille atmosphérique par pixel (16 à 32 pas) appuyé sur les LUTs ; limbe
+lumineux physique, renforçable par ArtParams.rim_strength sans halo uniforme.
+Rayons solaires : volume de froxels éclairé avec la carte d'ombre des nuages et l'ombre de la planète →
+vrais rayons volumétriques près du terminateur et en contre-jour. Filtre radial écran interdit.
+Ambiance : harmoniques sphériques (SH ordre 2) du ciel recalculées quand le soleil bouge, pour éclairer
+terrain et nuages.
+6.3 Nuages volumétriques (engine/clouds)
+Coquille sphérique entre cloud_base_km et cloud_top_km.
+Carte météo cubemap 6×512² (couverture, type de nuage, précipitation) animée par advection lente le
+long de vents zonaux (alizés, vents d'ouest).
+Densité : bruit Perlin-Worley 3D 128³ (forme) + Worley 32³ (érosion des bords) + curl noise 2D
+(déformation). Profils verticaux par type (cumulus, stratocumulus, cumulonimbus).
+Look cotonneux : érosion de détail faible, remappage de densité qui gonfle les dômes, bords doux,
+silhouettes en chou-fleur bien lisibles depuis l'orbite.
+Éclairage : loi de Beer, fonction de phase double Henyey-Greenstein, effet « powder », approximation de
+diffusion multiple par octaves (Wrenninge), lumière ambiante via SH ciel, couleur au crépuscule issue de la
+transmittance atmosphérique.
+Ray march adaptatif (saut d'espace vide, pas croissants), ¼ de résolution + mise à jour en damier 4×4 +
+reprojection temporelle ; historique invalidé explicitement quand caméra ou soleil sautent.
+Carte d'ombre des nuages (transmittance intégrée vers le soleil) utilisée par terrain, océan et atmosphère.
+Paramètres exposés : couverture, densité, hauteur, épaisseur, douceur, gonflement, vitesse, diffusion
+interne, température des hautes lumières.
+6.4 Océans et rivages (engine/ocean)
+Surface sphérique au sea_level ; masque de profondeur issu du relief.
+
+=====PAGE=====
+Couleur : absorption par profondeur (turquoise clair en eau peu profonde → bleu profond), diffusion sous-
+surface approximée.
+BRDF : Fresnel (Schlick), GGX, reflet solaire (glint) dont la rugosité dépend de la distance (filtrage pour éviter
+le scintillement à l'orbite).
+Vagues : sommes de Gerstner + cartes de normales qui défilent, amplitude atténuée avec la distance. FFT
+seulement si une capture prouve un gain visible en dessous de 50 km.
+Écume : bandes animées le long des côtes (champ de distance au rivage), selon pente, profondeur et
+énergie des vagues ; stable dans l'espace, sans scintillement.
+Transition plage/eau sans liseré lumineux systématique.
+Nuit : reflets des lumières côtières et du ciel nocturne (reflet de lune : après le démonstrateur).
+6.5 Lumière, jour/nuit, ombres (engine/lighting)
+Soleil : lumière directionnelle filtrée par la transmittance atmosphérique (couleur chaude naturelle au
+crépuscule).
+Rotation planétaire et inclinaison axiale réelles ; saisons optionnelles (P6).
+Ombres du relief : horizon maps ou ray march en screen-space + ombres de la carte nuages.
+Face nocturne : lumière nocturne froide et faible (étoiles ; la lune viendra plus tard), lueur atmosphérique
+(airglow) discrète, lumières des villes émissives qui s'allument progressivement au crépuscule, faibles
+reflets sur l'eau.
+Option P6 : aurores aux pôles (volume émissif) pour les planètes froides.
+6.6 Civilisations (engine/civ)
+La civilisation est un système paramétrique comme les autres : on peut ne pas en avoir, en définir à la
+génération, ou en créer et en faire grandir en direct. Le moteur ne contient aucune règle de jeu ; il simule et
+dessine une occupation du sol pilotée par des paramètres.
+Paramètres (CivParams global, SettlementParams par foyer) | Paramètre | Rôle | Plage | |---|---|---| | enabled / None |
+Planète vierge ou habitée | — | | origins | Foyers initiaux (positions ou nombre tiré par seed) | 0 à 256 | |
+coverage_target | Part de terres émergées occupée à terme | 0 → 1 (1 = planète-ville) | | allow_water | Extension sur
+l'eau (ports, plateformes, villes flottantes) | non / côtier / total | | spread_model | Façon de se répandre | radial, le
+long des fleuves et côtes, en réseau (routes), organique (croissance par agrégation), en archipel de satellites,
+mélange pondéré | | spread_rate | Vitesse de croissance (en temps planète) | 0 → ∞ | | terrain_affinity | Poids :
+côte, fleuve, plaine, altitude, pente, climat | 0 → 1 chacun | | density_profile | Densité du centre vers la périphérie |
+courbe éditable | | vertical_profile | Hauteur des bâtiments selon la densité : villages bas → tours → méga-
+structures | courbe éditable, hauteur max | | tech_level | Vocabulaire de formes (maisons, immeubles, arcologies) |
+0 → 1 continu | | style | Palette, arrondi, toits, matériaux | preset + surcharge | | night_lights | Couleur, intensité,
+scintillement, heure d'allumage | — | | infrastructure | Routes, ponts, lignes lumineuses entre villes | on/off +
+densité |
+Simulation - Champ d'occupation sur cubemap (6×1024² minimum) : densité, hauteur, type, âge. Mis à jour sur
+GPU (compute) par le spread_model, guidé par les champs d'habitabilité du générateur (6.1, étape 7). -
+Déterministe : état = fonction de (seed, paramètres, liste horodatée des événements spawn/set/remove). Rejouable
+et capturable. - Création à la volée : spawn_settlement en un point → la croissance démarre à l'image suivante.
+Accélération du temps possible (time-lapse de 0 à planète-ville). - La croissance respecte le relief : pas de
+bâtiments sur les pentes fortes sauf si tech_level élevé (terrasses, structures sur pilotis).
+Rendu (doit tenir le budget même à 100 % de couverture) - LOD hiérarchique piloté par le GPU : culling et
+dessin indirects (draw_indirect), aucune liste de bâtiments côté CPU. - Proche (< 20 km) : bâtiments 3D instanciés
+générés procéduralement (formes arrondies, mignonnes, matériaux crédibles). - Moyen : blocs extrudés depuis le
+champ de densité, ombrés et éclairés. - Orbite : matériau de sol « ville » (albédo, rugosité, hauteur apparente,
+
+=====PAGE=====
+occlusion) + carte d'émission nocturne ; à couverture totale, la surface entière devient une ville lumineuse la nuit. -
+Les villes influencent l'environnement : teinte du sol, éclairage nocturne des nuages bas (rétrodiffusion orangée),
+reflets sur l'eau, légère brume urbaine optionnelle. - Transitions de LOD par fondu morphologique, sans popping.
+6.7 Espace (engine/space)
+Fond étoilé procédural (catalogue généré par seed, magnitudes, couleurs de température), légère Voie
+lactée.
+Disque solaire HDR + bloom. Lunes : hors démonstrateur, mais le modèle de données prévoit dès P0 des
+corps en orbite autour d'une planète (BodyId parent → enfant) et un canal d'éclairage secondaire, pour les
+ajouter sans refonte.
+Données Système/Galaxie : GalaxyId → SystemId → BodyId, positions f64, éphémérides simples. Tests
+uniquement, aucun rendu.
+6.8 Image finale (engine/post)
+HDR linéaire RGBA16F partout.
+TAA : jitter Halton, vecteurs de mouvement (planète en rotation incluse), clamp de voisinage dans YCoCg ;
+aucun ghosting sur le limbe et les nuages.
+Bloom physique (chaîne de flous à mip décroissants), intensité faible.
+Exposition automatique par histogramme, adaptation lente ; mode manuel.
+Tone mapping : AgX ou « Tony McMapface » (ADR), puis étalonnage par LUT 3D 32³ éditable.
+Facultatif : grain, vignettage, aberration chromatique très légère (désactivés par défaut).
+6.9 Rendu de référence (tools/capture)
+Mode « Cinéma » : accumulation progressive (pas de ray march fixe, 1 spp de bruit bleu par image, 256 images)
+pour produire l'image « vérité » à laquelle on compare le temps réel.
+6.10 Climat, météo et densité atmosphérique (engine/weather)
+Le climat et la météo sont des paramètres de planète au même titre que le relief : ils décident de la densité et du
+type des nuages, de la couleur et de l'épaisseur du ciel, et de l'ambiance de chaque monde.
+Atmosphère (AtmosphereParams) | Paramètre | Effet visible | Plage | |---|---|---| | density (pression relative à une
+Terre = 1) | Épaisseur du halo, douceur du terminateur, saturation du ciel | 0 (aucune) → 10 (très dense, brumeuse)
+| | scale_height_km | Hauteur de la couche diffusante | 2 → 30 | | rayleigh_tint | Couleur dominante du ciel (bleu,
+turquoise, violet, rosé…) | couleur, via garde-fous d'harmonie | | haze (Mie) | Brume, halo autour du soleil,
+crépuscules laiteux | 0 → 1 | | ozone | Profondeur du bleu au zénith, pureté des couchers | 0 → 2 | | sunset_palette |
+Couleurs du crépuscule (or, rose, corail, magenta) | preset + surcharge | Toutes les LUTs (6.2) sont recalculées à la
+volée quand un paramètre change ; transitions douces (interpolation sur ≥ 1 s).
+Climat (ClimateParams) | Paramètre | Effet | Plage | |---|---|---| | mean_temperature | Glaces, déserts, forêts, mers
+gelées | glaciaire → torride | | axial_tilt_deg, seasons | Saisons : calottes qui avancent/reculent, couleurs de
+végétation qui changent | 0 → 45°, on/off | | humidity | Quantité de nuages et de pluie, verdure | 0 → 1 | |
+wind_cells | Nombre de bandes de vents (1 à 5 par hémisphère) → bandes nuageuses | 1 → 5 | | wind_strength |
+Vitesse de déplacement et étirement des nuages | 0 → 1 | | ocean_currents | Côtes chaudes/froides, brouillards
+côtiers | on/off | Le climat alimente les biomes (6.1, étape 5) et la météo.
+Météo (WeatherParams) — dynamique en temps réel | Paramètre | Effet | Plage | |---|---|---| | cloud_coverage |
+Couverture moyenne | 0 → 1 (garde-fou : ciel dégagé ≥ 20 % sauf preset « tempête ») | | cloud_mix | Répartition
+cumulus / stratus / cirrus / cumulonimbus | poids | | storm_frequency | Orages, cyclones en spirale avec œil, fronts |
+0 → 1 | | precipitation | Rideaux de pluie et neige visibles sous les nuages, sol mouillé plus sombre et brillant | 0 →
+
+=====PAGE=====
+1 | | lightning | Éclairs dans les cumulonimbus, très visibles côté nuit | 0 → 1 | | fog | Brouillard dans les vallées et
+sur les côtes au lever du soleil | 0 → 1 | | dust | Tempêtes de poussière (planètes arides), voile ocre | 0 → 1 | | aurora
+| Aurores polaires (voir 6.5) | 0 → 1 | | weather_speed | Vitesse d'évolution (accélérable pour les time-lapses) | 0 → ∞
+|
+Simulation - Carte météo cubemap (6×512², 6.3) mise à jour sur GPU : advection par les vents de bandes, cycles
+de formation/dissipation selon humidité et température, cyclones générés aux latitudes tropicales avec rotation
+selon l'hémisphère. - Déterministe : état = fonction de (seed, paramètres, temps). On peut sauter à n'importe
+quelle heure et retrouver la même météo. - La météo pilote : densité et type des nuages (6.3), ombres, pluie,
+éclairs (lumière ponctuelle dans le volume), humidité du sol, brume (6.2), couleur de l'océan agité et écume (6.4). -
+Presets météo : « Beau temps », « Variable », « Saison des pluies », « Tempête », « Brumes du matin », « Tempête
+de sable », « Nuit d'aurores ». - Budget : simulation ≤ 0,3 ms GPU par image (incluse dans la passe 3).
+7. Outils obligatoires (tools/)
+Viewer : seed, famille, tous les ArtParams, heure, vitesse de rotation, soleil, exposition, preset, affichage de
+chaque passe isolée (albédo, normales, altitude, biomes, densité nuages, ombres, historique TAA).
+Capture déterministe : seed + descripteur + caméra + heure + preset + hash des shaders → image
+identique bit à bit sur la même machine.
+Vidéo : export de séquences PNG (rotation complète 360°, cycle jour/nuit, zoom rapide).
+Benchmark : scènes fixes, rapport JSON (médiane et P95 par passe, VRAM, RAM, temps de génération,
+GPU/pilote/OS, commit).
+Comparaison : galerie HTML côte à côte avec l'illustration et les versions précédentes (progression visible
+d'une itération à l'autre). Différence et SSIM servent seulement à détecter les régressions entre versions de
+TESS, jamais à mesurer la ressemblance avec l'illustration.
+Rechargement à chaud des shaders WGSL.
+8. Scènes de test officielles
+ID Scène
+S01 Cadrage proche de l'illustration, midi (pour mesurer combien on la dépasse).
+S02 Aube sur le terminateur, rayons solaires visibles.
+S03 Contre-jour total (soleil derrière la planète), limbe lumineux.
+S04 Crépuscule à moyenne altitude, nuages colorés.
+S05 Face nocturne, villes allumées, ciel étoilé.
+S06 Rotation complète 360° en 20 s (vidéo).
+S07 Zoom rapide orbite → 5 km (vidéo, test popping/ghosting).
+S08 Côte d'archipel soleil bas (glint, écume).
+S09 Tempête : couverture nuageuse 90 %.
+S10 Les 10 seeds officielles, mêmes conditions.
+S11 Planète vierge (aucune civilisation).
+S12 Time-lapse : 3 foyers créés en direct, croissance jusqu'à 30 % de couverture, jour/nuit (vidéo).
+S13 Planète-ville à 100 % de couverture, vue d'orbite de jour puis de nuit, et zoom jusqu'aux bâtiments.
+S14 Comparaison des spread_model (radial, fleuves/côtes, réseau, organique) sur la même seed.
+
+=====PAGE=====
+ID Scène
+S15 Même seed, densité d'atmosphère 0 / 0,5 / 1 / 3 / 8, au crépuscule.
+S16 Les 7 presets météo sur la même seed ; cyclone en time-lapse ; orage de nuit avec éclairs.
+S17 100 seeds tirées au hasard : planche contact à l'angle héros (test « chaque planète est un cadeau »).
+S18 Séquence de révélation à l'ouverture (vidéo).
+9. Critères d'acceptation (Gates)
+Gate Critères mesurables
+G1 —
+Première
+image
+S01 rendue sans artefact visible ; ton mignon et masses colorées validés par le propriétaire ; déjà au moins
+aussi beau que l'illustration.
+G2 — Lumière S02 à S05 validés ; rotation S06 sans scintillement visible ; transition jour/nuit continue ; le propriétaire juge
+le rendu nettement plus impressionnant que l'illustration.
+G3 — Diversité 10 seeds (2 par famille) toutes validées « belles » par le propriétaire ; S11 à S16 validées, dont la planète-
+ville dans le budget de G4 ; S17 : au moins 95 des 100 seeds au hasard jugées « belles » par le propriétaire.
+G4 — Temps
+réel
+60 FPS (P95 ≤ 16,6 ms) en 1440p preset Haut sur GPU de référence ; VRAM ≤ 6 Go ; génération d'une
+planète ≤ 10 s ; aucune fuite mémoire sur 30 min.
+G5 — Go/No-
+Go
+G1–G4 atteints + rapport de risques + décision écrite du propriétaire.
+10. Feuille de route
+Jalon Contenu Sortie
+P0 Fondations Fenêtre, RHI, render graph, timestamps, capture, coordonnées
+f64, CI
+Triangle + capture déterministe +
+rapport de perf en CI
+P1 Silhouette Cube-sphère LOD, relief simple, couleurs, caméra orbitale, HDR +
+tone mapping
+S01 qui retrouve le ton de
+l'illustration
+P2 Atmosphère &
+lumière
+LUTs, limbe, perspective aérienne, rotation, jour/nuit, SH G2 partiel (sans nuages)
+P3 Nuages &
+météo
+Carte météo, densité, ray march, ombres, rayons solaires, presets
+météo, pluie, éclairs
+S02, S03, S09, S16 convaincants
+en vidéo
+P4 Océans Eau, glint, écume, rivages S08 validé
+P5 Diversité Tectonique, érosion, hydrologie, biomes, familles, civilisations
+paramétriques
+G3
+P6 Finition TAA, bloom, étalonnage, nuit (villes, airglow), étoiles, aurores,
+presets, garde-fous de beauté, angle héros, révélation
+Galerie de référence validée ; S17,
+S18
+P7 Décision Optimisation, profilage, documentation G4, G5
+Ordre impératif : P0 terminé et validé avant tout module visuel. Après P1, A3/A4/A5 peuvent travailler en
+parallèle.
+
+=====PAGE=====
+11. Organisation : le studio TESS
+TESS est conçu comme par une entreprise spécialisée dans la création de moteurs. Chaque rôle est tenu par un
+agent (Claude ou Codex) avec un mandat, des dossiers, des responsables et des livrables vérifiables. Le
+propriétaire du projet est à la fois client et président : il tranche la vision, le style et le Go/No-Go.
+11.1 Organigramme
+                         PROPRIÉTAIRE (humain) — vision, validation artistique, Go/No-Go
+                                            │
+        ┌───────────────────────────────────┼───────────────────────────────────┐
+  D1 Directeur technique           D2 Directeur artistique            D3 Producteur (orchestrateur)
+        │                                   │                                   │
+  Conseil d'architecture            Pôle Art & beauté                  Planning, tickets, intégration
+  AR1 Moteur  AR2 Rendu             A11 Direction artistique                    │
+  AR3 Procédural  AR4 Performance   Q3 Critique visuel                 DOC1 Rédacteur technique
+        │
+  ┌─────┼──────────────┬──────────────┬──────────────┬──────────────┬──────────────┐
+ R&D   Fondations     Monde          Ciel           Eau & image    Outils         Qualité
+ R1    A1 Core/RHI    A2 Terrain     A3 Atmosphère  A5 Océans      A8 Outils      A9 QA/Perf
+ R2    A7 Espace      A10 Civil.     A4 Nuages/mét. A6 Image                      Q2 Relecteur
+11.2 Rôles
+Code Rôle Mandat Possède Rend compte
+à
+D1 Directeur
+technique
+Vision technique, arbitrage final des ADR et RFC
+techniques, budgets de performance, choix de
+pile
+docs/adr/, docs/rfc/
+(décision)
+Propriétaire
+D2 Directeur
+artistique
+Garant du style « mignon + lumière
+spectaculaire » et du principe « chaque planète
+est un cadeau » ; pré-valide tout visuel avant le
+propriétaire
+assets/reference/,
+presets esthétiques
+Propriétaire
+D3 Producteur /
+orchestrateur
+Découpe le backlog en tickets, attribue, suit le
+tableau, ordonne les fusions, prépare les démos.
+Ne code pas.
+docs/board.md,
+docs/tickets/
+Propriétaire
+AR1 Architecte
+moteur
+Runtime, render graph, mémoire, contrats
+publics, API
+docs/contracts/,
+engine/render (API)
+D1
+AR2 Architecte rendu Ordre des passes, modèle d'éclairage, formats
+HDR, budget par passe
+docs/rendering.md D1
+AR3 Architecte
+procédural
+Génération, déterminisme, formats de données
+planète, climat, civilisations
+docs/procedural.md D1
+AR4 Architecte
+performance
+Profilage GPU, stratégie d'optimisation, presets
+qualité, matériel cible
+docs/performance.md D1
+R1 Veille
+technologique
+Suit l'état de l'art (SIGGRAPH, GDC, HPG, JCGT…)
+; propose les techniques qui feraient mieux que
+ce cahier
+docs/research/ D1
+R2 Prototypeur Bancs d'essai jetables pour comparer des
+techniques avant adoption, avec captures et
+mesures
+prototypes/ D1
+
+=====PAGE=====
+Code Rôle Mandat Possède Rend compte
+à
+A1…
+A11
+Développeurs de
+pôle
+Voir 11.3 leurs dossiers engine/… Architecte du
+domaine
+A9 QA /
+performance
+CI, tests, benchmarks, détection de régressions tests/, tools/benchmark,
+.github/
+AR4
+Q2 Relecteur de
+code
+Revue croisée (un modèle relit l'autre), sécurité
+mémoire, lisibilité
+— D1
+Q3 Critique visuel Juge chaque capture sur l'effet « waouh » et la
+progression par rapport aux versions
+précédentes ; rédige un avis argumenté
+docs/reviews/ D2
+DOC1 Rédacteur
+technique
+Tient ce cahier à jour, l'index des ADR/RFC, le
+journal des versions, les README
+docs/ (hors ADR) D3
+11.3 Pôles de production
+Pôle Agents Dossiers Architecte
+référent
+Fondations A1 Core/RHI, A7 Espace &
+données
+engine/core, engine/gpu, engine/render,
+engine/world, engine/space
+AR1
+Monde A2 Terrain, A10 Civilisations engine/planet, engine/civ AR3
+Ciel A3 Atmosphère & lumière, A4
+Nuages & météo
+engine/atmosphere, engine/lighting,
+engine/clouds, engine/weather
+AR2
+Eau &
+image
+A5 Océans, A6 Image engine/ocean, engine/post AR2
+Art A11 Direction artistique engine/beauty D2
+Outils A8 Outils tools/viewer, tools/capture AR1
+Répartition des modèles par défaut (modifiable par D3 selon les résultats observés) : Claude pour la direction,
+l'architecture, la R&D, la critique visuelle et la revue ; Codex pour l'implémentation. Toute revue est faite par un
+modèle différent de l'auteur.
+11.4 Cycle d'une itération
+1. Planification (D3 + D1 + D2) : choix des tickets du jalon en cours, ordre, dépendances, budget GPU de
+chaque ticket.
+2. Conception : pour toute fonctionnalité nouvelle, l'agent écrit une note de conception d'une page
+(docs/design/) : approche, alternatives écartées, coût estimé. L'architecte du domaine l'approuve.
+3. Prototype (R2) si la technique est incertaine : deux approches comparées sur captures et mesures, décision
+documentée.
+4. Implémentation : un agent, une branche, un worktree, ses dossiers.
+5. Revues : code (Q2), performance (A9 puis AR4 si budget dépassé), visuel (Q3 puis D2).
+6. Intégration : D3 fusionne dans l'ordre des dépendances, CI verte obligatoire.
+7. Démonstration : galerie des scènes de test + rapport de performance remis au propriétaire.
+8. Rétrospective : ce qui a coûté cher, ce qui a raté, règles à changer → DOC1 met à jour le document.
+
+=====PAGE=====
+11.5 Cycle de vie d'un ticket
+Backlog → Prêt → En cours → En revue → Validé → Fusionné (ou Bloqué, avec la raison). Chaque ticket est un fichier
+docs/tickets/T-NNN.md :
+id, titre, jalon, pôle, agent, architecte référent
+objectif | entrées | interfaces touchées | dossiers autorisés
+tests | scènes de test concernées | budget GPU (ms) | artefacts attendus
+difficulté (1–4) | modèle | niveau d'effort | budget de tokens
+définition de terminé | dépendances | statut
+Rapport de fin de ticket (obligatoire, dans la PR) : ce qui est fait, preuves (captures, vidéos, mesures avant/après),
+limites connues, suites proposées.
+11.6 Communication et escalade
+Tout échange est écrit et tracé (tickets, PR, ADR, RFC). Aucune décision orale ou implicite.
+Tableau de bord unique : docs/board.md (ou les issues GitHub), tenu par D3.
+Escalade : agent bloqué → architecte référent → D1 (technique) ou D2 (visuel) → propriétaire. Un blocage
+de plus d'une itération remonte automatiquement au propriétaire.
+Un agent qui a besoin d'un changement hors de ses dossiers ouvre un ticket pour l'agent propriétaire ; il ne
+le fait jamais lui-même.
+11.7 Qui décide quoi
+Sujet Propose Décide
+Implémentation interne d'un module Agent de pôle Architecte référent
+Contrat ou API partagée Architecte D1 (ADR)
+Technique de rendu, budget de passe AR2 / AR4 D1
+Style, palette, critère de beauté A11 / Q3 D2, puis propriétaire aux gates
+Planning, ordre, attribution D3 D3
+Changement de ce cahier (RFC) Tout architecte, R1, D1, D2 Voir 11.8
+Vision, périmètre, matériel cible, Go/No-Go Direction Propriétaire
+11.8 Ce document est vivant : remise en cause par les architectes
+Ce cahier des charges est un point de départ, pas un plafond. Les architectes et la R&D sont encouragés à le
+contester s'ils trouvent une voie qui donne une meilleure image ou de meilleures performances. La qualité finale
+prime sur la fidélité à ce document.
+Procédure RFC (docs/rfc/RFC-NNN-titre.md) : 1. Problème : ce que le cahier actuel empêche ou fait moins bien. 2.
+Proposition : la nouvelle approche (technique, pile, organisation, budget…). 3. Preuves : prototype R2 avec
+captures comparatives et mesures. Pas de preuve, pas de décision. 4. Coût : effort, risques, impact sur les autres
+pôles et sur le planning. 5. Changements du cahier : sections exactes à réécrire.
+Décision : examen par le Conseil d'architecture (D1, AR1–AR4, avec D2 pour tout impact visuel). D1 tranche les
+sujets techniques, D2 les sujets visuels. Une RFC acceptée → DOC1 publie une nouvelle version du cahier (v3.1,
+v3.2…) avec un journal des changements ; les agents concernés sont notifiés par D3.
+
+=====PAGE=====
+Peut être remis en cause par le Conseil seul : techniques de rendu, algorithmes, résolutions, budgets par passe,
+découpage des modules et des agents, choix de bibliothèques, ordre des jalons, scènes de test.
+Exige l'accord du propriétaire : la vision (mignon + lumière spectaculaire, « chaque planète est un cadeau »), le
+périmètre, le moteur écrit de zéro, la séparation moteur/jeu, le déterminisme, la plateforme et le matériel cible, les
+gates G1–G5, et tout changement de langage ou d'API GPU (par exemple passer de wgpu à Vulkan ou DX12 natif
+pour du ray tracing matériel).
+11.9 Montée en charge
+Phase Agents actifs
+P0 D1, D3, AR1, AR4, A1, A7, A8, A9, DOC1
+P1–P2 + D2, AR2, AR3, A2, A3, A6, Q2, Q3, R1
+P3–P5 + A4, A5, A10, A11, R2
+P6–P7 Effectif complet, priorité à la finition et à
+l'optimisation
+Au plus 6 agents qui écrivent du code en même temps, pour limiter les
+conflits d'intégration.
+11.10 Règles techniques communes
+Un agent = une branche + un worktree + ses dossiers. Ne jamais modifier un fichier hors de son
+périmètre.
+Changement d'API partagée (docs/contracts) : ADR → validation D1 → seulement ensuite le code.
+CI obligatoire sur chaque PR : cargo fmt --check, cargo clippy -D warnings, tests, validation des shaders
+(naga), capture des scènes concernées, benchmark ciblé, comparaison avec la capture précédente.
+Fusion sur main uniquement par D3, avec CI verte et revues acceptées.
+11.11 Effort des agents et économie de tokens
+L'effort de réflexion d'un agent doit être proportionné à la difficulté réelle de la tâche. Gaspiller des tokens sur
+une tâche simple est une faute, au même titre qu'un dépassement de budget GPU.
+Barème (fixé par D3 dans chaque ticket, contestable par l'architecte référent) : | Niveau | Type de tâche | Exemples
+| Modèle / effort | |---|---|---|---| | 1 — Mécanique | Aucune décision, résultat évident | Renommage, formatage,
+mise à jour de doc, ajout d'un paramètre à l'UI, correction de lint | Modèle léger, effort bas | | 2 — Standard |
+Implémentation d'une conception déjà validée | Passe de rendu simple, tests unitaires, outil de capture,
+sérialisation | Modèle standard, effort moyen | | 3 — Complexe | Plusieurs modules, choix techniques locaux,
+réglages fins | LOD sans fissures, océan, croissance des civilisations, TAA, optimisation d'une passe | Modèle fort,
+effort élevé | | 4 — Critique | Architecture, recherche, problème non résolu | ADR, RFC, render graph, nuages
+volumétriques, diffusion atmosphérique, bug GPU introuvable | Modèle le plus fort, effort maximal |
+Règles - Monter d'un cran seulement sur preuve : deux échecs (CI rouge ou revue refusée) au même niveau →
+D3 relève l'effort d'un niveau, en le notant dans le ticket. - Redescendre dès que possible : une fois la conception
+validée, l'implémentation d'une tâche de niveau 4 est découpée en tickets de niveau 2 ou 3. - Revues
+proportionnées : une revue se fait au niveau du ticket, sauf pour engine/gpu, engine/render, engine/clouds et
+engine/atmosphere, toujours relus au niveau 3 minimum. - Contexte minimal : un agent ne lit que son ticket, les
+contrats qui le concernent (docs/contracts/), la note de conception et les sections utiles de ce cahier. Jamais tout
+le dépôt ni tout le cahier par défaut. - Résumés plutôt que relectures : chaque module tient un README court
+(rôle, interfaces, limites) que les autres agents lisent à la place du code. - Sorties concises : rapports, notes et
+messages courts et factuels ; pas de répétition du ticket, pas de journaux complets collés (seulement l'extrait utile).
+
+=====PAGE=====
+- Pas de travail spéculatif : un agent ne code pas « au cas où » hors de son ticket. - Suivi : chaque rapport de fin
+de ticket indique les tokens consommés. D3 publie à chaque itération la consommation par pôle et par niveau, et
+ajuste le barème lors de la rétrospective.
+11.12 Définition de terminé (commune)
+Compile sans avertissement ; tests verts ; aucun fichier hors périmètre ; capture reproductible jointe ; coût GPU
+mesuré et dans le budget ; limites documentées dans le README du module ; revues acceptées ; visible dans le
+viewer ; rapport de fin de ticket rédigé.
+12. Backlog des deux premières itérations
+Itération 0 — Fondations (P0)
+Ticket Agent Terminé quand
+ADR-001 pile technique D1 +
+AR1
+Choix Rust/wgpu/WGSL acté, limites connues listées.
+ADR-002 coordonnées et
+précision
+D1 +
+AR1
+f64 CPU, camera-relative, repères Galaxie→Système→Planète documentés.
+ADR-003 render graph et
+contrats
+D1 +
+AR1
+RenderFeature, FrameContext, PlanetDescriptor v0 figés.
+T0.1 fenêtre + device +
+swapchain
+A1 Fenêtre 1440p, redimensionnement, Vulkan et DX12 testés.
+T0.2 render graph minimal A1 2 passes chaînées, barrières automatiques, timestamps par passe affichés.
+T0.3 IDs et coordonnées A7 Tests de précision : erreur < 1 mm à 1 UA de l'origine après conversion
+camera-relative.
+T0.4 CI + capture déterministe A9 2 exécutions → images identiques ; rapport JSON publié en artefact CI.
+T0.5 viewer minimal A8 Panneaux seed, caméra, soleil, preset, bouton capture.
+Itération 1 — Première planète (P1)
+Ticket Agent Terminé quand
+T1.1 cube-sphère + CDLOD A2 Zoom orbite → 5 km sans fissure ni popping visible (vidéo S07).
+T1.2 relief v0 + couleurs A2 Continents arrondis, côtes, palette inspirée de l'illustration ; seed reproductible.
+T1.3 atmosphère v0 A3 LUTs + limbe + soleil orientable ; S01 et S03 capturées.
+T1.4 HDR + tone mapping v0 A6 Exposition auto, AgX, aucune saturation brutale.
+T1.5 prototype nuages isolés A4 Un champ de cumulus dans une boîte, coût GPU mesuré en ¼ résolution.
+T1.6 prototype rivage A5 Dégradé de profondeur et liseré d'écume statique sur une île test.
+T1.7 revue + galerie D3/A9 Galerie HTML S01 publiée (illustration à côté, pour situer le point de départ).
+
+=====PAGE=====
+13. Risques
+Risque Parade
+Superbe mais trop lent Budget par passe dès P0, ¼ résolution + reprojection, presets.
+Nuages bruités / ghosting Vidéos de test S06/S07 à chaque PR nuages, invalidation explicite de
+l'historique.
+Planètes toutes pareilles Métriques morphologiques (hypsométrie, longueur de côtes), revue des 10
+seeds.
+Limites de wgpu (pas de mesh shaders, RT
+expérimental)
+Tout le pipeline conçu en compute + raster classiques ; écarts documentés en
+ADR.
+Agents en conflit Périmètres de dossiers stricts, worktrees, ADR, CI.
+Style qui dérive vers le photoréalisme froid…
+ou vers le dessin animé
+Revue du ton par D2 à chaque itération, validation du propriétaire à chaque
+gate.
+Planète-ville trop coûteuse Rendu entièrement piloté par le GPU, LOD hiérarchique, matériau de sol à
+l'orbite ; S13 mesurée à chaque PR de engine/civ.
+14. Décisions arrêtées et points ouverts
+Arrêté : saisons et aurores livrées en P6 ; lunes reportées après le démonstrateur (modèle de données prêt dès P0,
+voir 6.7).
+Ouvert : nom et visuel des 10 seeds officielles (choisis en P5).
+Prochaine action : lancer uniquement l'itération 0. Aucun module visuel avant validation de P0.
