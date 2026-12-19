@@ -16,7 +16,7 @@ Statut : accepté par D1 le 2026-12-19. Références : cahier §1.3, §1.4, §3 
   dans l'ordre wgpu des cubemaps : +X, −X, +Y, −Y, +Z, −Z.
 - Quadtree par face, tuiles 65×65 sommets, CDLOD avec morphing ; `TileKey { face, level, x, y }` (ADR-003).
 - **Échelle miniature (ADR-005)** : rayon par défaut `radius_km = 100` ; toutes les formes sont exprimées en
-  fractions du rayon R (plateau ≈ 0,034 R, collines ≈ 0,008 R, dômes de montagne, îlots ≤ 0,0085 R).
+  fractions du rayon R (terres ≈ 0,03 R, grands reliefs ≈ 0,06–0,08 R, collines ≈ 0,005–0,01 R).
   `ArtParams::relief_exaggeration` = multiplicateur global, défaut 1,0.
 
 ## Données générées (P1 : relief v0)
