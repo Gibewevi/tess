@@ -1,6 +1,6 @@
 //! Panneau egui du viewer et réglages qui alimentent le `FrameContext`.
 use glam::DVec3;
-use tess_render::{ExposureMode, FrameMetrics, QualityPreset};
+use tess_render::{DebugView, ExposureMode, FrameMetrics, QualityPreset};
 use tess_world::{PlanetFamily, StarLight};
 
 use crate::orbit::{OrbitCamera, MAX_DISTANCE_M, MIN_DISTANCE_M};
@@ -34,6 +34,7 @@ pub struct ViewerSettings {
     pub auto_compensation_ev: f32,
     pub manual_ev100: f32,
     pub quality: QualityPreset,
+    pub debug_view: DebugView,
 }
 
 impl Default for ViewerSettings {
@@ -49,6 +50,7 @@ impl Default for ViewerSettings {
             auto_compensation_ev: 0.0,
             manual_ev100: 15.0,
             quality: QualityPreset::High,
+            debug_view: DebugView::Final,
         }
     }
 }
@@ -127,6 +129,30 @@ pub fn draw(
                     .show_ui(ui, |ui| {
                         for (family, name) in FAMILIES {
                             ui.selectable_value(&mut settings.family, family, name);
+                        }
+                    });
+                ui.separator();
+
+                let debug_name = match settings.debug_view {
+                    DebugView::Final => "Final",
+                    DebugView::Albedo => "Albedo",
+                    DebugView::Normal => "Normal",
+                    DebugView::Depth => "Depth",
+                    DebugView::Altitude => "Altitude",
+                    DebugView::Lod => "LOD",
+                };
+                egui::ComboBox::from_label("Vue de debug")
+                    .selected_text(debug_name)
+                    .show_ui(ui, |ui| {
+                        for (view, name) in [
+                            (DebugView::Final, "Final"),
+                            (DebugView::Albedo, "Albedo"),
+                            (DebugView::Normal, "Normales"),
+                            (DebugView::Depth, "Profondeur"),
+                            (DebugView::Altitude, "Altitude"),
+                            (DebugView::Lod, "LOD"),
+                        ] {
+                            ui.selectable_value(&mut settings.debug_view, view, name);
                         }
                     });
                 ui.separator();

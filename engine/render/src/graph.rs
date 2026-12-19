@@ -1,4 +1,4 @@
-use crate::{FrameContext, FrameMetrics, TimestampFrame};
+use crate::{DebugView, FrameContext, FrameMetrics, FrameUniforms, TimestampFrame};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use thiserror::Error;
 
@@ -87,6 +87,25 @@ enum ResourceDesc {
         name: &'static str,
         desc: TextureDesc,
     },
+    SharedRef(&'static str),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SharedResourceDesc {
+    Texture(TextureDesc),
+    Buffer(BufferDesc),
+}
+
+impl From<TextureDesc> for SharedResourceDesc {
+    fn from(value: TextureDesc) -> Self {
+        Self::Texture(value)
+    }
+}
+
+impl From<BufferDesc> for SharedResourceDesc {
+    fn from(value: BufferDesc) -> Self {
+        Self::Buffer(value)
+    }
 }
 
 impl ResourceDesc {
@@ -110,6 +129,7 @@ struct PassDecl {
 #[derive(Default)]
 pub struct GraphBuilder {
     resources: Vec<ResourceDesc>,
+    shared_names: Vec<(&'static str, ResourceId)>,
     passes: Vec<PassDecl>,
     current_feature: Option<usize>,
 }
@@ -125,6 +145,26 @@ impl GraphBuilder {
 
     pub fn import_texture(&mut self, name: &'static str, desc: TextureDesc) -> ResourceId {
         self.push_resource(ResourceDesc::ImportedTexture { name, desc })
+    }
+
+    /// Déclare une ressource nommée accessible à toutes les features.
+    pub fn create_shared(
+        &mut self,
+        name: &'static str,
+        desc: impl Into<SharedResourceDesc>,
+    ) -> ResourceId {
+        let desc = match desc.into() {
+            SharedResourceDesc::Texture(desc) => ResourceDesc::TransientTexture(desc),
+            SharedResourceDesc::Buffer(desc) => ResourceDesc::TransientBuffer(desc),
+        };
+        let id = self.push_resource(desc);
+        self.shared_names.push((name, id));
+        id
+    }
+
+    /// Résout un nom partagé lors de la compilation, même s'il sera créé plus tard.
+    pub fn shared(&mut self, name: &'static str) -> ResourceId {
+        self.push_resource(ResourceDesc::SharedRef(name))
     }
 
     pub fn add_pass(&mut self, name: &'static str, kind: PassKind, side_effect: bool) -> PassId {
@@ -167,15 +207,53 @@ impl GraphBuilder {
     }
 
     pub fn compile(self) -> Result<CompiledGraph, GraphError> {
-        let mut predecessors = vec![BTreeSet::new(); self.passes.len()];
-        let mut last_writer = vec![None; self.resources.len()];
-        let mut readers_since_write = vec![Vec::new(); self.resources.len()];
+        let mut resources = self.resources;
+        let mut aliases: Vec<usize> = (0..resources.len()).collect();
+        let mut names = HashMap::new();
+        for (name, id) in self.shared_names {
+            if names.insert(name, id).is_some() {
+                return Err(GraphError::DuplicateShared(name));
+            }
+        }
+        let shared_descs: HashMap<_, _> = names
+            .iter()
+            .map(|(name, id)| (*name, (id.0, resources[id.0])))
+            .collect();
+        let shared_resources: BTreeSet<_> = names.values().map(|id| id.0).collect();
+        for (index, resource) in resources.iter_mut().enumerate() {
+            if let ResourceDesc::SharedRef(name) = *resource {
+                let (target, desc) = shared_descs
+                    .get(name)
+                    .ok_or(GraphError::UnknownShared(name))?;
+                aliases[index] = *target;
+                *resource = *desc;
+            }
+        }
+        let mut passes = self.passes;
+        for pass in &mut passes {
+            for resource in pass.reads.iter_mut().chain(&mut pass.writes) {
+                if resource.0 >= aliases.len() {
+                    return Err(GraphError::UnknownResource(*resource));
+                }
+                resource.0 = aliases[resource.0];
+            }
+        }
+        let mut predecessors = vec![BTreeSet::new(); passes.len()];
+        let mut last_writer = vec![None; resources.len()];
+        let mut readers_since_write = vec![Vec::new(); resources.len()];
+        let mut shared_writers = vec![None; resources.len()];
+        for (pass_index, pass) in passes.iter().enumerate() {
+            for resource in &pass.writes {
+                if shared_resources.contains(&resource.0) {
+                    shared_writers[resource.0] = Some(PassId(pass_index));
+                }
+            }
+        }
 
-        for (pass_index, pass) in self.passes.iter().enumerate() {
+        for (pass_index, pass) in passes.iter().enumerate() {
             let pass_id = PassId(pass_index);
             for &resource in &pass.reads {
-                let resource_desc = self
-                    .resources
+                let resource_desc = resources
                     .get(resource.0)
                     .ok_or(GraphError::UnknownResource(resource))?;
                 if pass.writes.contains(&resource) {
@@ -187,6 +265,16 @@ impl GraphBuilder {
                 match last_writer[resource.0] {
                     Some(writer) => {
                         predecessors[pass_index].insert(writer);
+                    }
+                    None if shared_resources.contains(&resource.0) => {
+                        let writer =
+                            shared_writers[resource.0].ok_or(GraphError::ReadBeforeWrite {
+                                pass: pass.name,
+                                resource,
+                            })?;
+                        if writer != pass_id {
+                            predecessors[pass_index].insert(writer);
+                        }
                     }
                     None if !resource_desc.is_imported() => {
                         return Err(GraphError::ReadBeforeWrite {
@@ -200,15 +288,17 @@ impl GraphBuilder {
             }
 
             for &resource in &pass.writes {
-                if resource.0 >= self.resources.len() {
+                if resource.0 >= resources.len() {
                     return Err(GraphError::UnknownResource(resource));
                 }
                 if let Some(writer) = last_writer[resource.0] {
                     predecessors[pass_index].insert(writer);
                 }
-                for reader in &readers_since_write[resource.0] {
-                    if *reader != pass_id {
-                        predecessors[pass_index].insert(*reader);
+                if !shared_resources.contains(&resource.0) {
+                    for reader in &readers_since_write[resource.0] {
+                        if *reader != pass_id {
+                            predecessors[pass_index].insert(*reader);
+                        }
                     }
                 }
                 readers_since_write[resource.0].clear();
@@ -216,7 +306,7 @@ impl GraphBuilder {
             }
 
             for &dependency in &pass.explicit_dependencies {
-                if dependency.0 >= self.passes.len() {
+                if dependency.0 >= passes.len() {
                     return Err(GraphError::UnknownPass(dependency));
                 }
                 predecessors[pass_index].insert(dependency);
@@ -224,11 +314,11 @@ impl GraphBuilder {
         }
 
         let full_order = topological_order(&predecessors)?;
-        let mut live = vec![false; self.passes.len()];
+        let mut live = vec![false; passes.len()];
         let mut stack = VecDeque::new();
-        for (index, pass) in self.passes.iter().enumerate() {
+        for (index, pass) in passes.iter().enumerate() {
             let writes_import = pass.writes.iter().any(|resource| {
-                self.resources
+                resources
                     .get(resource.0)
                     .is_some_and(|desc| desc.is_imported())
             });
@@ -247,16 +337,17 @@ impl GraphBuilder {
         }
 
         let order: Vec<PassId> = full_order.into_iter().filter(|pass| live[pass.0]).collect();
-        let mut active_resources = vec![false; self.resources.len()];
+        let mut active_resources = vec![false; resources.len()];
         for pass_id in &order {
-            let pass = &self.passes[pass_id.0];
+            let pass = &passes[pass_id.0];
             for resource in pass.reads.iter().chain(&pass.writes) {
                 active_resources[resource.0] = true;
             }
         }
         Ok(CompiledGraph {
-            resources: self.resources,
-            passes: self.passes,
+            resources,
+            aliases,
+            passes,
             order,
             active_resources,
         })
@@ -301,6 +392,7 @@ fn topological_order(predecessors: &[BTreeSet<PassId>]) -> Result<Vec<PassId>, G
 #[derive(Debug)]
 pub struct CompiledGraph {
     resources: Vec<ResourceDesc>,
+    aliases: Vec<usize>,
     passes: Vec<PassDecl>,
     order: Vec<PassId>,
     active_resources: Vec<bool>,
@@ -324,6 +416,10 @@ impl CompiledGraph {
 pub enum GraphError {
     #[error("cycle dans le render graph")]
     Cycle,
+    #[error("ressource partagée inconnue : {0}")]
+    UnknownShared(&'static str),
+    #[error("ressource partagée déclarée plusieurs fois : {0}")]
+    DuplicateShared(&'static str),
     #[error("ressource inconnue {0:?}")]
     UnknownResource(ResourceId),
     #[error("passe inconnue {0:?}")]
@@ -356,6 +452,7 @@ pub struct ImportedTexture<'a> {
     pub desc: TextureDesc,
 }
 
+#[derive(Clone, Copy)]
 pub enum ResolvedResource<'a> {
     Unused,
     Texture(&'a wgpu::TextureView),
@@ -369,6 +466,8 @@ pub struct PassContext<'encoder, 'resources> {
     pub device: &'resources wgpu::Device,
     pub queue: &'resources wgpu::Queue,
     pub frame: &'resources FrameContext,
+    pub frame_uniforms: &'resources wgpu::BindGroup,
+    pub frame_uniforms_layout: &'resources wgpu::BindGroupLayout,
     pub pass_id: PassId,
     pub pass_name: &'static str,
     pub pass_kind: PassKind,
@@ -395,6 +494,14 @@ pub struct RenderGraph {
     features: Vec<Box<dyn RenderFeature>>,
     compiled: CompiledGraph,
     pool: ResourcePool,
+    frame_gpu: Option<FrameGpuResources>,
+    debug_view: DebugView,
+}
+
+struct FrameGpuResources {
+    buffer: wgpu::Buffer,
+    layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
 }
 
 impl RenderGraph {
@@ -415,7 +522,13 @@ impl RenderGraph {
             features,
             compiled,
             pool: ResourcePool::default(),
+            frame_gpu: None,
+            debug_view: DebugView::Final,
         })
+    }
+
+    pub fn set_debug_view(&mut self, debug_view: DebugView) {
+        self.debug_view = debug_view;
     }
 
     pub fn ordered_pass_names(&self) -> impl Iterator<Item = &'static str> + '_ {
@@ -433,10 +546,51 @@ impl RenderGraph {
     ) -> FrameMetrics {
         let started = std::time::Instant::now();
         let mut allocated = self.allocate_resources(device, imports);
-        let mut resolved = Vec::with_capacity(self.compiled.resources.len());
+        let frame_gpu = self.frame_gpu.get_or_insert_with(|| {
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("tess-frame-uniforms-layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<FrameUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                }],
+            });
+            let buffer = tess_gpu::create_buffer(
+                device,
+                "tess-frame-uniforms",
+                std::mem::size_of::<FrameUniforms>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tess-frame-uniforms-bind-group"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            FrameGpuResources {
+                buffer,
+                layout,
+                bind_group,
+            }
+        });
+        let frame_uniforms = FrameUniforms::from_context(frame, self.debug_view);
+        queue.write_buffer(&frame_gpu.buffer, 0, bytemuck::bytes_of(&frame_uniforms));
+        let mut resolved: Vec<_> = (0..self.compiled.resources.len())
+            .map(|_| ResolvedResource::Unused)
+            .collect();
         for (resource_index, desc) in self.compiled.resources.iter().enumerate() {
-            if !self.compiled.active_resources[resource_index] {
-                resolved.push(ResolvedResource::Unused);
+            if !self.compiled.active_resources[resource_index]
+                || self.compiled.aliases[resource_index] != resource_index
+            {
                 continue;
             }
             match *desc {
@@ -446,14 +600,14 @@ impl RenderGraph {
                     else {
                         unreachable!("texture temporaire allouée")
                     };
-                    resolved.push(ResolvedResource::Texture(&resource.view));
+                    resolved[resource_index] = ResolvedResource::Texture(&resource.view);
                 }
                 ResourceDesc::TransientBuffer(_) => {
                     let Some(PooledResource::Buffer(resource)) = allocated[resource_index].as_ref()
                     else {
                         unreachable!("buffer temporaire alloué")
                     };
-                    resolved.push(ResolvedResource::Buffer(&resource.buffer));
+                    resolved[resource_index] = ResolvedResource::Buffer(&resource.buffer);
                 }
                 ResourceDesc::ImportedTexture { name, desc } => {
                     let imported = imports
@@ -464,9 +618,18 @@ impl RenderGraph {
                         imported.desc, desc,
                         "descripteur de texture importée inattendu"
                     );
-                    resolved.push(ResolvedResource::Texture(imported.view));
+                    resolved[resource_index] = ResolvedResource::Texture(imported.view);
+                }
+                ResourceDesc::SharedRef(_) => {
+                    unreachable!("référence partagée résolue à la compilation")
                 }
             }
+        }
+        for (index, &target) in self.compiled.aliases.iter().enumerate() {
+            if index == target {
+                continue;
+            }
+            resolved[index] = resolved[target];
         }
 
         for (query_index, pass_id) in self.compiled.order.iter().enumerate() {
@@ -481,6 +644,8 @@ impl RenderGraph {
                 device,
                 queue,
                 frame,
+                frame_uniforms: &frame_gpu.bind_group,
+                frame_uniforms_layout: &frame_gpu.layout,
                 pass_id: *pass_id,
                 pass_name: pass.name,
                 pass_kind: pass.kind,
@@ -535,6 +700,9 @@ impl RenderGraph {
                             "descripteur de texture importée inattendu"
                         );
                         None
+                    }
+                    ResourceDesc::SharedRef(_) => {
+                        unreachable!("référence partagée résolue à la compilation")
                     }
                 }
             })
@@ -662,6 +830,70 @@ mod tests {
         assert_eq!(
             graph.ordered_pass_names().collect::<Vec<_>>(),
             ["compute", "raster"]
+        );
+    }
+
+    #[test]
+    fn shared_read_resolves_a_later_declaration() {
+        let mut builder = GraphBuilder::default();
+        let shared = builder.shared("scene.color");
+        let surface = builder.import_texture(
+            "surface",
+            TextureDesc::new(
+                8,
+                8,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ),
+        );
+        let present = builder.add_pass("present", PassKind::Render, false);
+        builder.read(present, shared);
+        builder.write(present, surface);
+        let color = builder.create_shared("scene.color", texture());
+        let render = builder.add_pass("render", PassKind::Compute, false);
+        builder.write(render, color);
+
+        let graph = builder.compile().unwrap();
+        assert_eq!(
+            graph.ordered_pass_names().collect::<Vec<_>>(),
+            ["render", "present"]
+        );
+    }
+
+    #[test]
+    fn shared_name_must_be_known_and_unique() {
+        let mut unknown = GraphBuilder::default();
+        let resource = unknown.shared("missing");
+        let pass = unknown.add_pass("read", PassKind::Compute, true);
+        unknown.read(pass, resource);
+        assert_eq!(
+            unknown.compile().unwrap_err(),
+            GraphError::UnknownShared("missing")
+        );
+
+        let mut duplicate = GraphBuilder::default();
+        duplicate.create_shared("scene.color", texture());
+        duplicate.create_shared("scene.color", texture());
+        assert_eq!(
+            duplicate.compile().unwrap_err(),
+            GraphError::DuplicateShared("scene.color")
+        );
+    }
+
+    #[test]
+    fn shared_declaration_order_does_not_change_resolution() {
+        let mut builder = GraphBuilder::default();
+        let first = builder.create_shared("scene.color", texture());
+        let second = builder.shared("scene.color");
+        assert_ne!(first, second);
+        let writer = builder.add_pass("writer", PassKind::Compute, false);
+        let reader = builder.add_pass("reader", PassKind::Compute, true);
+        builder.write(writer, first);
+        builder.read(reader, second);
+        let graph = builder.compile().unwrap();
+        assert_eq!(
+            graph.ordered_pass_names().collect::<Vec<_>>(),
+            ["writer", "reader"]
         );
     }
 

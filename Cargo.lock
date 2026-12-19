@@ -2527,6 +2527,7 @@ dependencies = [
 name = "tess-render"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "tess-gpu",
  "tess-world",
