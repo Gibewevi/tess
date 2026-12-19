@@ -1,0 +1,61 @@
+// atmosphere.luts — LUT de diffusion multiple 32×32 : Ψ_ms(r, μ_s) (Hillaire 2020 §5.5, éq. 5–10).
+// Un groupe de 64 invocations par texel ; chaque invocation intègre 4 directions (256 au total, sphère complète).
+
+@group(1) @binding(0) var<uniform> atmosphere: AtmosphereUniforms;
+@group(1) @binding(1) var lut_sampler: sampler;
+@group(1) @binding(2) var transmittance_lut: texture_2d<f32>;
+@group(1) @binding(8) var multiscatter_out: texture_storage_2d<rgba16float, write>;
+
+// Pas de Ψ_ms pendant son propre calcul.
+fn multiscatter(r: f32, mu_s: f32) -> vec3<f32> {
+    return vec3<f32>(0.0);
+}
+
+const SQRT_DIRECTIONS: u32 = 16u;
+const MS_STEPS: f32 = 24.0;
+
+var<workgroup> shared_luminance: array<vec3<f32>, 64>;
+var<workgroup> shared_transfer: array<vec3<f32>, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) local: u32) {
+    let uv = (vec2<f32>(group.xy) + 0.5) / MULTISCATTER_LUT_SIZE;
+    let params = sun_altitude_params(uv, MULTISCATTER_LUT_SIZE);
+    let r = params.x;
+    let mu_s = params.y;
+    let origin = vec3<f32>(0.0, 0.0, r);
+    let sun = vec3<f32>(sqrt(max(0.0, 1.0 - mu_s * mu_s)), 0.0, mu_s);
+
+    var luminance = vec3<f32>(0.0);
+    var transfer = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let index = local * 4u + k;
+        let a = (f32(index % SQRT_DIRECTIONS) + 0.5) / f32(SQRT_DIRECTIONS);
+        let b = (f32(index / SQRT_DIRECTIONS) + 0.5) / f32(SQRT_DIRECTIONS);
+        let theta = 2.0 * PI * a;
+        let cos_phi = 1.0 - 2.0 * b;
+        let sin_phi = sqrt(max(0.0, 1.0 - cos_phi * cos_phi));
+        let dir = vec3<f32>(cos(theta) * sin_phi, sin(theta) * sin_phi, cos_phi);
+        let s = integrate_scattering(origin, dir, sun, 1e30, MS_STEPS, MS_MODE | WITH_GROUND);
+        luminance += s.luminance;
+        transfer += s.multi_scattering_as_one;
+    }
+    shared_luminance[local] = luminance;
+    shared_transfer[local] = transfer;
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+        if local < stride {
+            shared_luminance[local] += shared_luminance[local + stride];
+            shared_transfer[local] += shared_transfer[local + stride];
+        }
+        workgroupBarrier();
+    }
+    if local == 0u {
+        // Moyenne sur la sphère × phase isotrope (∫ … dω / 4π).
+        let count = f32(SQRT_DIRECTIONS * SQRT_DIRECTIONS);
+        let second_order = shared_luminance[0] / count;
+        let f_ms = min(shared_transfer[0] / count, vec3<f32>(0.99));
+        let psi = second_order / (vec3<f32>(1.0) - f_ms);
+        textureStore(multiscatter_out, vec2<i32>(group.xy), vec4<f32>(psi, 1.0));
+    }
+}

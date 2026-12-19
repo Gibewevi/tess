@@ -1,0 +1,34 @@
+// atmosphere.camera_luts — LUT de vue du ciel 192×108 depuis l'altitude de la caméra (Hillaire 2020 §5.3).
+// Paramétrage non linéaire en latitude (résolution concentrée à l'horizon), longitude relative au soleil.
+
+@group(1) @binding(0) var<uniform> atmosphere: AtmosphereUniforms;
+@group(1) @binding(1) var lut_sampler: sampler;
+@group(1) @binding(2) var transmittance_lut: texture_2d<f32>;
+@group(1) @binding(3) var multiscatter_lut: texture_2d<f32>;
+@group(1) @binding(8) var sky_view_out: texture_storage_2d<rgba16float, write>;
+
+const SKY_VIEW_STEPS: f32 = 30.0;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if f32(id.x) >= SKY_VIEW_LUT_SIZE.x || f32(id.y) >= SKY_VIEW_LUT_SIZE.y {
+        return;
+    }
+    let r = clamp(atmosphere.camera_position.w, bottom_radius() + 1.0, top_radius() - 1.0);
+    let up = camera_position() / max(atmosphere.camera_position.w, 1.0);
+    let mu_s = dot(up, sun_direction());
+    let uv = (vec2<f32>(id.xy) + 0.5) / SKY_VIEW_LUT_SIZE;
+    let angles = sky_view_params(r, uv);
+    let view_cos = angles.x;
+    let light_view_cos = angles.y;
+    let sun = vec3<f32>(sqrt(max(0.0, 1.0 - mu_s * mu_s)), 0.0, mu_s);
+    let view_sin = sqrt(max(0.0, 1.0 - view_cos * view_cos));
+    let dir = vec3<f32>(
+        view_sin * light_view_cos,
+        view_sin * sqrt(max(0.0, 1.0 - light_view_cos * light_view_cos)),
+        view_cos,
+    );
+    let origin = vec3<f32>(0.0, 0.0, r);
+    let s = integrate_scattering(origin, dir, sun, 1e30, SKY_VIEW_STEPS, WITH_MULTISCATTER);
+    textureStore(sky_view_out, vec2<i32>(id.xy), vec4<f32>(s.luminance, 1.0));
+}

@@ -41,6 +41,8 @@ tess-world = { path = "engine/world" }
 tess-planet = { path = "engine/planet" }
 tess-space = { path = "engine/space" }
 tess-post = { path = "engine/post" }
+tess-atmosphere = { path = "engine/atmosphere" }
+tess-lighting = { path = "engine/lighting" }
 tess-capture = { path = "tools/capture" }
 
 [workspace.lints.rust]

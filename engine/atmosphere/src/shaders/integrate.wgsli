@@ -1,0 +1,119 @@
+// Atmosphère — lecture des LUTs de transmittance / diffusion multiple et intégration le long d'un rayon
+// (Hillaire 2020, `IntegrateScatteredLuminance`). Le module hôte déclare `lut_sampler`, `transmittance_lut` et,
+// sauf pour la LUT de diffusion multiple elle-même, `multiscatter_lut`.
+
+fn sample_transmittance(r: f32, mu: f32) -> vec3<f32> {
+    return textureSampleLevel(transmittance_lut, lut_sampler, transmittance_uv(r, mu), 0.0).rgb;
+}
+
+// Transmittance vers le soleil depuis (r, μ_s), ombre de la planète comprise.
+fn sun_transmittance(r: f32, mu_s: f32) -> vec3<f32> {
+    return sample_transmittance(r, mu_s) * planet_shadow(r, mu_s);
+}
+
+struct ScatteringResult {
+    // Luminance diffusée pour un éclairement solaire unité (multiplier par `sun_illuminance()`).
+    luminance: vec3<f32>,
+    transmittance: vec3<f32>,
+    // Transfert de diffusion multiple (f_ms, Hillaire 2020 éq. 7), mode `MS_MODE` seulement.
+    multi_scattering_as_one: vec3<f32>,
+};
+
+const MS_MODE: u32 = 1u;
+const WITH_GROUND: u32 = 2u;
+const WITH_MULTISCATTER: u32 = 4u;
+
+// Intègre la diffusion le long de [0, t_limit] du rayon (origin, dir), bornée à la coquille atmosphérique et au sol.
+// `steps` échantillons uniformes au milieu des segments ; extinction intégrée analytiquement par segment
+// (conservation d'énergie, Hillaire 2015). Flags : MS_MODE (phase isotrope, accumule f_ms), WITH_GROUND (rebond
+// lambertien du sol si le rayon le touche), WITH_MULTISCATTER (ajoute Ψ_ms de la LUT).
+fn integrate_scattering(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    sun: vec3<f32>,
+    t_limit: f32,
+    steps: f32,
+    flags: u32,
+) -> ScatteringResult {
+    return integrate_scattering_scaled(origin, dir, sun, t_limit, steps, flags, 1.0);
+}
+
+// Variante à densité du milieu multipliée par `density_scale` le long du rayon de vue (diffusion et extinction
+// ensemble : bilan d'énergie conservé). La lumière du soleil reste filtrée par l'atmosphère complète (LUTs).
+fn integrate_scattering_scaled(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    sun: vec3<f32>,
+    t_limit: f32,
+    steps: f32,
+    flags: u32,
+    density_scale: f32,
+) -> ScatteringResult {
+    var result: ScatteringResult;
+    result.luminance = vec3<f32>(0.0);
+    result.transmittance = vec3<f32>(1.0);
+    result.multi_scattering_as_one = vec3<f32>(0.0);
+
+    let top = ray_sphere(origin, dir, top_radius());
+    if top.y <= 0.0 {
+        return result;
+    }
+    let t_start = max(top.x, 0.0);
+    var t_end = top.y;
+    let ground = ray_sphere(origin, dir, bottom_radius());
+    var hits_ground = false;
+    if ground.x > 0.0 && ground.x < t_end {
+        t_end = ground.x;
+        hits_ground = true;
+    }
+    if t_limit < t_end {
+        t_end = t_limit;
+        hits_ground = false;
+    }
+    let length_m = t_end - t_start;
+    if length_m <= 0.0 {
+        return result;
+    }
+
+    let cos_theta = dot(dir, sun);
+    let ms_mode = (flags & MS_MODE) != 0u;
+    let phase_rayleigh = select(rayleigh_phase(cos_theta), 1.0 / (4.0 * PI), ms_mode);
+    let phase_mie = select(mie_phase(cos_theta), 1.0 / (4.0 * PI), ms_mode);
+    let with_ms = (flags & WITH_MULTISCATTER) != 0u;
+
+    let dt = length_m / steps;
+    var throughput = vec3<f32>(1.0);
+    for (var i = 0.0; i < steps; i += 1.0) {
+        let t = t_start + (i + 0.5) * dt;
+        let p = origin + dir * t;
+        let r = length(p);
+        let up = p / r;
+        var medium = sample_medium(r - bottom_radius());
+        medium.rayleigh *= density_scale;
+        medium.mie *= density_scale;
+        medium.scattering *= density_scale;
+        medium.extinction *= density_scale;
+        let extinction = max(medium.extinction, vec3<f32>(1e-20));
+        let segment_transmittance = exp(-extinction * dt);
+        let mu_s = dot(up, sun);
+        let to_sun = sun_transmittance(r, mu_s);
+        var source = to_sun * (medium.rayleigh * phase_rayleigh + medium.mie * phase_mie);
+        if with_ms {
+            source += multiscatter(r, mu_s) * medium.scattering;
+        }
+        let factor = (vec3<f32>(1.0) - segment_transmittance) / extinction;
+        result.luminance += throughput * source * factor;
+        result.multi_scattering_as_one += throughput * medium.scattering * factor;
+        throughput *= segment_transmittance;
+    }
+
+    if hits_ground && (flags & WITH_GROUND) != 0u {
+        let p = origin + dir * t_end;
+        let r = length(p);
+        let mu_s = dot(p / r, sun);
+        let to_sun = sun_transmittance(r, mu_s);
+        result.luminance += throughput * to_sun * max(mu_s, 0.0) * atmosphere.ground_albedo.xyz / PI;
+    }
+    result.transmittance = throughput;
+    return result;
+}

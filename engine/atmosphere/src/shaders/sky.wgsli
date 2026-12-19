@@ -1,0 +1,136 @@
+// atmosphere.sky — pixels de ciel (profondeur = 0) de `scene.color` : fond étoilé atténué, disque solaire, ciel et
+// limbe (ray march de la coquille depuis l'espace, LUT de vue du ciel depuis l'atmosphère). Les pixels de surface
+// sont écrits par `lighting.deferred` (perspective aérienne comprise). En vue de debug LUT, la passe écrit tout
+// l'écran. Composé après frame.wgsl, common.wgsli, integrate.wgsli, ms_sample.wgsli, read.wgsli.
+
+@group(2) @binding(0) var depth_tex: texture_depth_2d;
+@group(2) @binding(1) var color_out: texture_storage_2d<rgba16float, write>;
+
+// Limite f16 de `scene.color`.
+const MAX_RADIANCE: f32 = 60000.0;
+
+fn hash33(v: vec3<u32>) -> vec3<f32> {
+    // PCG3D (Jarzynski & Olano 2020).
+    var p = v * 1664525u + 1013904223u;
+    p.x += p.y * p.z;
+    p.y += p.z * p.x;
+    p.z += p.x * p.y;
+    p = p ^ (p >> vec3<u32>(16u));
+    p.x += p.y * p.z;
+    p.y += p.z * p.x;
+    p.z += p.x * p.y;
+    return vec3<f32>(p) * (1.0 / 4294967296.0);
+}
+
+// Champ d'étoiles stable : une étoile au plus par cellule d'une grille cubique (direction monde), tache gaussienne
+// d'au moins un pixel (pas de scintillement en rotation), distribution de magnitude à queue lourde.
+fn star_field(dir: vec3<f32>, pixel_angle: f32) -> vec3<f32> {
+    let a = abs(dir);
+    var face: u32;
+    var uv: vec2<f32>;
+    var axis: vec3<f32>;
+    if a.x >= a.y && a.x >= a.z {
+        face = select(1u, 0u, dir.x > 0.0);
+        uv = dir.yz / a.x;
+    } else if a.y >= a.z {
+        face = select(3u, 2u, dir.y > 0.0);
+        uv = dir.xz / a.y;
+    } else {
+        face = select(5u, 4u, dir.z > 0.0);
+        uv = dir.xy / a.z;
+    }
+    let cells = 220.0;
+    let grid = (uv * 0.5 + 0.5) * cells;
+    let base = floor(grid);
+    let sigma = max(pixel_angle * 0.75, 1e-5);
+    var radiance = vec3<f32>(0.0);
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let cell = base + vec2<f32>(f32(dx), f32(dy));
+            if cell.x < 0.0 || cell.y < 0.0 || cell.x >= cells || cell.y >= cells {
+                continue;
+            }
+            let h = hash33(vec3<u32>(u32(cell.x), u32(cell.y), face * 7919u + 17u));
+            if h.x > 0.12 {
+                continue;
+            }
+            let star_uv = (cell + 0.15 + 0.7 * h.yz) / cells * 2.0 - 1.0;
+            // Même face → la direction de l'étoile se reconstruit à partir de la face du pixel.
+            var star_dir: vec3<f32>;
+            let s = select(-1.0, 1.0, (face & 1u) == 0u);
+            if face < 2u {
+                star_dir = vec3<f32>(s, star_uv.x, star_uv.y);
+            } else if face < 4u {
+                star_dir = vec3<f32>(star_uv.x, s, star_uv.y);
+            } else {
+                star_dir = vec3<f32>(star_uv.x, star_uv.y, s);
+            }
+            star_dir = normalize(star_dir);
+            let d = length(dir - star_dir);
+            let h2 = hash33(vec3<u32>(u32(cell.y), u32(cell.x), face + 101u));
+            // Magnitude : queue lourde (beaucoup d'étoiles faibles, quelques brillantes).
+            let brightness = pow(h2.x, 12.0) + 0.015 * h2.y;
+            let tint = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(1.0, 0.86, 0.7), h2.z);
+            radiance += tint * brightness * exp(-0.5 * d * d / (sigma * sigma));
+        }
+    }
+    return radiance * atmosphere.options.y;
+}
+
+fn sun_disk(dir: vec3<f32>) -> vec3<f32> {
+    let sun = sun_direction();
+    let radius = atmosphere.style.y;
+    let cos_angle = dot(dir, sun);
+    if cos_angle < cos(radius) {
+        return vec3<f32>(0.0);
+    }
+    // Assombrissement centre-bord simple (u = 0,6).
+    let x = clamp(acos(clamp(cos_angle, -1.0, 1.0)) / radius, 0.0, 1.0);
+    let mu = sqrt(max(0.0, 1.0 - x * x));
+    let limb = (1.0 - 0.6 * (1.0 - mu)) / (1.0 - 0.6 / 3.0);
+    return sun_illuminance() / (PI * radius * radius) * limb;
+}
+
+fn lut_debug(pixel: vec2<f32>) -> vec3<f32> {
+    let uv = pixel / vec2<f32>(frame.resolution);
+    let mode = u32(atmosphere.options.z + 0.5);
+    let illuminance = dot(sun_illuminance(), vec3<f32>(0.2126, 0.7152, 0.0722));
+    switch mode {
+        case 1u: { return textureSampleLevel(transmittance_lut, lut_sampler, uv, 0.0).rgb * illuminance * 0.1; }
+        case 2u: { return textureSampleLevel(multiscatter_lut, lut_sampler, uv, 0.0).rgb * illuminance; }
+        case 3u: { return textureSampleLevel(sky_view_lut, lut_sampler, uv, 0.0).rgb * illuminance; }
+        case 4u: { return abs(textureSampleLevel(irradiance_lut, lut_sampler, uv, 0.0).rgb) * illuminance; }
+        case 5u: {
+            let uvw = vec3<f32>(uv, (atmosphere.extra.y + 0.5) / AP_SLICES);
+            return textureSampleLevel(aerial_scattering_lut, lut_sampler, uvw, 0.0).rgb * illuminance;
+        }
+        default: {
+            let uvw = vec3<f32>(uv, (atmosphere.extra.y + 0.5) / AP_SLICES);
+            return textureSampleLevel(aerial_transmittance_lut, lut_sampler, uvw, 0.0).rgb * illuminance * 0.1;
+        }
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(color_out);
+    if id.x >= size.x || id.y >= size.y || frame.debug_view != 0u {
+        return;
+    }
+    let p = vec2<i32>(id.xy);
+    let pixel = vec2<f32>(id.xy) + 0.5;
+    if atmosphere.options.z > 0.5 {
+        textureStore(color_out, p, vec4<f32>(min(lut_debug(pixel), vec3<f32>(MAX_RADIANCE)), 1.0));
+        return;
+    }
+    if textureLoad(depth_tex, p, 0) > 0.0 {
+        return;
+    }
+    let dir = view_direction(pixel);
+    let pixel_angle = 2.0 * atan(1.0 / frame.proj[1][1]) / f32(frame.resolution.y);
+    let background = star_field(dir, pixel_angle) + sun_disk(dir);
+    let scattering = view_scattering(pixel, dir, 1e30, true, 1.0);
+    // Rayon de ciel : la diffusion vient de la coquille traversée au plus près du sol → rasant.
+    let color = scattering.luminance * rim_boost(1.0) + background * scattering.transmittance;
+    textureStore(color_out, p, vec4<f32>(min(color, vec3<f32>(MAX_RADIANCE)), 1.0));
+}

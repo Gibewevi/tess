@@ -1,0 +1,26 @@
+[package]
+name = "tess-lighting"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+tess-atmosphere = { workspace = true }
+tess-render = { workspace = true }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+glam = { workspace = true }
+image = { workspace = true }
+naga = { workspace = true }
+pollster = { workspace = true }
+tess-benchmark = { path = "../../tools/benchmark" }
+tess-planet = { workspace = true }
+tess-post = { workspace = true }
+tess-world = { workspace = true }

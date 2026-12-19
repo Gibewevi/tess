@@ -1,0 +1,5 @@
+// Lecture de la LUT de diffusion multiple Ψ_ms(r, μ_s) (Hillaire 2020), pondérée par le facteur artistique.
+fn multiscatter(r: f32, mu_s: f32) -> vec3<f32> {
+    let uv = sun_altitude_uv(r, mu_s, MULTISCATTER_LUT_SIZE);
+    return textureSampleLevel(multiscatter_lut, lut_sampler, uv, 0.0).rgb * atmosphere.options.w;
+}

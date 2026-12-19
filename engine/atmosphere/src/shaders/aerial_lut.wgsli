@@ -1,0 +1,25 @@
+// atmosphere.camera_luts — perspective aérienne en froxels 32×32×32 (Hillaire 2020 §5.4) : luminance diffusée
+// (unité d'éclairement) et transmittance RGB entre la caméra et la profondeur de la tranche. Tranches réparties en
+// racine carrée jusqu'à `style.w`.
+
+@group(1) @binding(0) var<uniform> atmosphere: AtmosphereUniforms;
+@group(1) @binding(1) var lut_sampler: sampler;
+@group(1) @binding(2) var transmittance_lut: texture_2d<f32>;
+@group(1) @binding(3) var multiscatter_lut: texture_2d<f32>;
+@group(1) @binding(8) var aerial_scattering_out: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(9) var aerial_transmittance_out: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if f32(id.x) >= AP_SLICES || f32(id.y) >= AP_SLICES || f32(id.z) >= AP_SLICES {
+        return;
+    }
+    let screen = (vec2<f32>(id.xy) + 0.5) / AP_SLICES * vec2<f32>(frame.resolution);
+    let dir = view_direction(screen);
+    let w = (f32(id.z) + 0.5) / AP_SLICES;
+    let t_max = w * w * atmosphere.style.w;
+    let steps = max(4.0, f32(id.z) + 2.0);
+    let s = integrate_scattering(camera_position(), dir, sun_direction(), t_max, steps, WITH_MULTISCATTER);
+    textureStore(aerial_scattering_out, vec3<i32>(id), vec4<f32>(s.luminance, 1.0));
+    textureStore(aerial_transmittance_out, vec3<i32>(id), vec4<f32>(s.transmittance, 1.0));
+}

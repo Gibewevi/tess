@@ -2491,6 +2491,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tess-atmosphere"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "pollster",
+ "tess-render",
+ "tess-world",
+ "wgpu",
+]
+
+[[package]]
 name = "tess-benchmark"
 version = "0.0.0"
 dependencies = [
@@ -2537,6 +2550,25 @@ dependencies = [
  "tracing",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "tess-lighting"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "image",
+ "naga",
+ "pollster",
+ "tess-atmosphere",
+ "tess-benchmark",
+ "tess-planet",
+ "tess-post",
+ "tess-render",
+ "tess-world",
+ "wgpu",
 ]
 
 [[package]]
