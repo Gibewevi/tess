@@ -25,11 +25,11 @@ Sortie attendue : S01 qui retrouve le ton de l'illustration. Répartition des mo
 | T1.0c | CI sans rendu logiciel | A9 | Claude / 1 | — | ✅ Fusionné |
 | T1.0d | CI plus rapide | A9 | Claude / 1 | — | ✅ Fusionné |
 | T1.0b | PlanetDescriptor v1 | A7 | Codex (codex exec) / 1 | ADR-004 | ✅ Fusionné (1er essai) |
-| T1.0a | Blackboard, FrameUniforms, DebugView, pipeline viewer | A1 | Codex (codex exec) / 2 | ADR-004 | 🔄 En cours |
+| T1.0a | Blackboard, FrameUniforms, DebugView, pipeline viewer | A1 | Codex (codex exec) / 2 | ADR-004 | ✅ Fusionné (1er essai) |
 | T1.5 | Prototype nuages isolés | A4 | Claude / 4 | — | 🔄 En cours |
 | T1.6 | Prototype rivage | A5 | Claude / 3 | — | ✅ Fusionné |
-| T1.1 | Cube-sphère + CDLOD + culling d'horizon | A2 | Claude / 3 | T1.0a/b | 📋 Backlog |
-| T1.4 | HDR + tone mapping AgX | A6 | Claude / 3 | T1.0a | 📋 Backlog |
+| T1.1 | Cube-sphère + CDLOD + culling d'horizon | A2 | Claude / 3 | T1.0a/b | 🔄 En cours |
+| T1.4 | HDR + tone mapping AgX | A6 | Claude / 3 | T1.0a | 🔄 En cours |
 | T1.2 | Relief v0 + couleurs | A2 | Claude / 3 | T1.1 | 📋 Backlog |
 | T1.3 | Atmosphère v0 + éclairage différé v0 | A3 | Claude / 4 | T1.0a/b, T1.1 | 📋 Backlog |
 | T1.7 | Galerie S01 + revues Q3/D2 | A9 + D3 | Claude / 2 | T1.2–T1.4 | 📋 Backlog |
