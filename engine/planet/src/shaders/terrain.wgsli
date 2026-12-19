@@ -1,0 +1,140 @@
+// planet.gbuffer : tuiles 65×65 en dessin indirect, morphing CDLOD par sommet → G-buffer.
+// Composé après frame.wgsl + common.wgsl.
+
+@group(1) @binding(1) var<storage, read> tiles: array<vec4<u32>>;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) dir: vec3<f32>,
+    @location(1) altitude: f32,
+    @location(2) grid: vec2<f32>,
+    @location(3) @interpolate(flat) level: u32,
+    @location(4) morph: f32,
+    @location(5) normal: vec3<f32>,
+};
+
+// Normale monde à partir du gradient analytique (xyz = ∇h par unité de direction, w = h).
+fn surface_normal(dir: vec3<f32>, hd: vec4<f32>) -> vec3<f32> {
+    let tangential = hd.xyz - dir * dot(dir, hd.xyz);
+    return normalize(dir - tangential / (planet.radius_m + hd.w));
+}
+
+// Position relative à une caméra (f64 découpé hi + lo) d'un point `dir·(R + h)`. Ne dépend que de (dir, h,
+// caméra) : un sommet partagé par plusieurs tuiles a la même position bit à bit (maillage étanche).
+fn relative_position(dir: vec3<f32>, h: f32, camera_high: vec3<f32>, camera_low: vec3<f32>) -> vec3<f32> {
+    let r = vec3<f32>(planet.radius_m);
+    let hi = dir * r;
+    let lo = fma(dir, r, -hi);
+    return ((hi - camera_high) + (lo - camera_low)) + dir * h;
+}
+
+// Ordre canonique de deux directions (identiques bit à bit d'une face à l'autre) : le choix de la cible de
+// morphing d'un sommet impair d'arête est le même dans les deux tuiles qui la partagent.
+fn dir_less(a: vec3<f32>, b: vec3<f32>) -> bool {
+    if a.x != b.x {
+        return a.x < b.x;
+    }
+    if a.y != b.y {
+        return a.y < b.y;
+    }
+    return a.z < b.z;
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VsOut {
+    let tile = tiles[instance];
+    let level = tile.x >> 8u;
+    let i = vertex % TILE_VERTICES;
+    let j = vertex / TILE_VERTICES;
+    let dir = tile_dir(tile, i, j);
+    let odd_i = (i & 1u) == 1u;
+    let odd_j = (j & 1u) == 1u;
+    let camera_high = frame.camera_pos_high.xyz;
+    let camera_low = frame.camera_pos_low.xyz;
+
+    let hd = height_d(dir);
+    var h = hd.w;
+    var position = relative_position(dir, h, camera_high, camera_low);
+    var normal = surface_normal(dir, hd);
+    var out_dir = dir;
+
+    // Morphing CDLOD : distance du sommet fin réel à la caméra de sélection (figée si la sélection est figée).
+    var morph = 0.0;
+    if level > 0u {
+        let lod_position = relative_position(dir, h, planet.lod_camera_high.xyz, planet.lod_camera_low.xyz);
+        let end = lod_range(level);
+        let start = end * (1.0 - 0.5 * planet.morph_ratio);
+        morph = clamp((length(lod_position) - start) / (end - start), 0.0, 1.0);
+    }
+    if morph > 0.0 && (odd_i || odd_j) {
+        // Sommet impair → glisse vers un sommet pair voisin (sur l'arête, ou sur la diagonale (0,0)-(1,1)).
+        // À morph = 1 il coïncide exactement avec lui : géométrie de la grille parente, sans T-jonction.
+        let da = tile_dir(tile, select(i, i - 1u, odd_i), select(j, j - 1u, odd_j));
+        let db = tile_dir(tile, select(i, i + 1u, odd_i), select(j, j + 1u, odd_j));
+        let target_dir = select(db, da, dir_less(da, db));
+        let target_hd = height_d(target_dir);
+        let target_position = relative_position(target_dir, target_hd.w, camera_high, camera_low);
+        let target_normal = surface_normal(target_dir, target_hd);
+        if morph >= 1.0 {
+            position = target_position;
+            normal = target_normal;
+            out_dir = target_dir;
+            h = target_hd.w;
+        } else {
+            position = mix(position, target_position, morph);
+            normal = normalize(mix(normal, target_normal, morph));
+            out_dir = normalize(mix(dir, target_dir, morph));
+            h = mix(h, target_hd.w, morph);
+        }
+    }
+
+    var out: VsOut;
+    out.clip = frame.view_proj * vec4<f32>(position, 1.0);
+    out.dir = out_dir;
+    out.altitude = h;
+    out.grid = vec2<f32>(f32(i), f32(j));
+    out.level = level;
+    out.morph = morph;
+    out.normal = normal;
+    return out;
+}
+
+struct GBufferOut {
+    @location(0) albedo: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) material: vec4<f32>,
+    @location(3) debug: vec4<f32>,
+};
+
+// Couleur provisoire par altitude (la palette stylisée est T1.2).
+fn placeholder_albedo(h: f32, slope: f32) -> vec3<f32> {
+    let t = h / planet.amplitude_m;
+    if h < 0.0 {
+        return mix(vec3<f32>(0.01, 0.06, 0.18), vec3<f32>(0.02, 0.25, 0.35), clamp(1.0 + 3.0 * t, 0.0, 1.0));
+    }
+    var c = mix(vec3<f32>(0.12, 0.32, 0.06), vec3<f32>(0.35, 0.30, 0.12), smoothstep(0.0, 0.25, t));
+    c = mix(c, vec3<f32>(0.30, 0.27, 0.25), smoothstep(0.2, 0.4, t));
+    c = mix(c, vec3<f32>(0.85, 0.87, 0.9), smoothstep(0.4, 0.55, t));
+    return mix(c, vec3<f32>(0.25, 0.23, 0.22), smoothstep(0.35, 0.7, slope));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> GBufferOut {
+    // Liseré de tuile (vue LOD) : distance au bord en unités de grille, épaisseur ≈ 1 pixel.
+    let edge_distance = min(min(in.grid.x, 64.0 - in.grid.x), min(in.grid.y, 64.0 - in.grid.y));
+    let edge = 1.0 - clamp(edge_distance / max(fwidth(edge_distance) * 1.5, 1e-6), 0.0, 1.0);
+
+    // Normale par sommet (gradient analytique du relief, morphée comme la géométrie : pas de popping).
+    let d = normalize(in.dir);
+    let n = normalize(in.normal);
+    let h0 = in.altitude;
+    let slope = 1.0 - dot(n, d);
+
+    let water = h0 < 0.0;
+    var out: GBufferOut;
+    out.albedo = vec4<f32>(placeholder_albedo(h0, slope * 20.0), 1.0);
+    out.normal = vec4<f32>(n, select(0.9, 0.2, water));
+    out.material = vec4<f32>(select(1.0, 2.0, water) / 255.0, select(0.0, 1.0, water), 0.0, 0.0);
+    out.debug = vec4<f32>(in.altitude, f32(in.level), in.morph, edge);
+    return out;
+}

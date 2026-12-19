@@ -1,6 +1,6 @@
 # tess-viewer
 
-Démonstrateur : démo du render graph T0.2 (compute dégradé → raster plein écran) + overlay egui. Propriétaire : A8 Outils.
+Démonstrateur : démo du render graph T0.2 + terrain planétaire T1.1 (`tess-planet`) + overlay egui. Propriétaire : A8 Outils.
 
 ## Utilisation
 
@@ -13,18 +13,24 @@ Démonstrateur : démo du render graph T0.2 (compute dégradé → raster plein 
 
 - `main.rs` : boucle winit, egui-winit + egui-wgpu ; l'overlay egui est la **passe finale** sur la swapchain (après le
   graphe). Construit un `FrameContext` complet à chaque image (caméra, soleil, exposition, qualité, `prev_view_proj`).
-- `pipeline.rs` : point d'enregistrement des features, dans l'ordre de `docs/rendering.md` ; actuellement la démo
-  fournit `scene.color`, présentée par `DebugPresent`.
+- `pipeline.rs` : point d'enregistrement des features, dans l'ordre de `docs/rendering.md` : démo (`scene.color`),
+  `PlanetFeature` (G-buffer + `scene.depth`, vues Lod/Altitude et aperçu Lambert dans `scene.color`), `DebugPresent`.
+- `panels/planet.rs` : réglages `tess-planet` partagés (`SharedPlanetControls`) : graine relief, rayon (10–1 000 km,
+  défaut 100 km, ADR-005), exagération du relief (× 0,03 R), LOD max, facteur LOD, figer la sélection LOD, aperçu
+  Lambert ; stats de sélection (nœuds testés, écartés frustum/horizon, tuiles dessinées par niveau, altitude).
 - `panels/mod.rs` : point d'accueil des sous-panneaux egui par feature.
 - `ui.rs` : `ViewerSettings` (seed, `PlanetFamily`, soleil azimut/élévation/lux/K, `ExposureMode`, `QualityPreset`),
   panneau gauche, stats (image, egui CPU, CPU du graphe, GPU total et par passe via `TimestampProfiler`).
-- `orbit.rs` : `OrbitCamera` → `CameraState` (−Z local vise l'origine, distance 6 500–1 000 000 km).
-- `demo.rs` : feature compute de démo du graphe T0.2. La sélection `DebugView` est exposée dans le panneau ; les
+- `orbit.rs` : `OrbitCamera` → `CameraState` (−Z local vise l'origine, distance 105–1 000 000 km, défaut 314 km :
+  0,05 R d'altitude minimale et vue planète entière pour R = 100 km, ADR-005).
+- `demo.rs` : feature compute de démo du graphe T0.2 (`demo_feature`). La sélection `DebugView` est exposée dans le panneau ; les
   différentes vues s'activeront quand les features correspondantes existeront.
 - Bouton « Capture PNG » → `tess_capture::readback_rgba8` sur l'image swapchain (usage `COPY_SRC` ajouté si supporté),
   PNG écrit sur un thread : `captures/<AAAAMMJJ-HHMMSS>-seed<seed>.png` (heure UTC).
 
 ## Limites
+
+- Bornes de distance de l'orbite en constantes pour R = 100 km : à dériver du rayon du `PlanetDescriptor` (A8).
 
 - La démo n'utilise pas la caméra, le soleil ni l'exposition : les valeurs sont prêtes dans `FrameUniforms`.
 - Seed et famille ne sont pas encore dans `FrameContext` (ils iront dans `PlanetDescriptor`).

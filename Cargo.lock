@@ -2532,6 +2532,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tess-planet"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "tess-core",
+ "tess-gpu",
+ "tess-render",
+ "tess-world",
+ "wgpu",
+]
+
+[[package]]
 name = "tess-render"
 version = "0.0.0"
 dependencies = [
@@ -2565,6 +2579,7 @@ dependencies = [
  "tess-capture",
  "tess-core",
  "tess-gpu",
+ "tess-planet",
  "tess-render",
  "tess-world",
  "tracing",

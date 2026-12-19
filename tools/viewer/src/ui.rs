@@ -132,6 +132,8 @@ pub fn draw(
                         }
                     });
                 ui.separator();
+                crate::panels::planet::draw(ui);
+                ui.separator();
 
                 let debug_name = match settings.debug_view {
                     DebugView::Final => "Final",

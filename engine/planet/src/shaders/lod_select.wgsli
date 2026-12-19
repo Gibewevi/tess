@@ -1,0 +1,257 @@
+// planet.lod_select : sélection CDLOD + culling frustum/horizon sur GPU (miroir de lod.rs::select_tiles).
+// Composé après frame.wgsl + common.wgsl. File en largeur : un dispatch indirect par niveau, puis `prepare`
+// calcule la plage du niveau suivant et les arguments du dispatch. Sortie : liste de tuiles + dessin indirect.
+
+struct NodeQueue {
+    tail: atomic<u32>,
+    begin: u32,
+    end: u32,
+    overflow: atomic<u32>,
+    culled_frustum: atomic<u32>,
+    culled_horizon: atomic<u32>,
+    tested: atomic<u32>,
+    _pad: u32,
+    drawn_per_level: array<atomic<u32>, 24>,
+    nodes: array<vec4<u32>>,
+};
+
+struct DrawArgs {
+    index_count: u32,
+    instance_count: atomic<u32>,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+
+// Deux listes : tuiles normales (grille 65×65) et tuiles entièrement morphées (au-delà de lod_range(niveau)),
+// dessinées avec les seuls sommets pairs (grille 33×33, géométrie identique, 4× moins de sommets).
+struct DrawLists {
+    fine: DrawArgs,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    coarse: DrawArgs,
+};
+
+struct DispatchArgs {
+    x: u32,
+    y: u32,
+    z: u32,
+};
+
+@group(1) @binding(1) var<storage, read_write> queue: NodeQueue;
+@group(1) @binding(2) var<storage, read_write> tiles: array<vec4<u32>>;
+@group(1) @binding(3) var<storage, read_write> draw: DrawLists;
+@group(1) @binding(4) var<storage, read_write> dispatch_args: DispatchArgs;
+// Bornes [h_min, h_max] par tuile, niveaux 0..TABLE_LEVEL concaténés (voir bounds.rs).
+@group(1) @binding(5) var<storage, read> height_bounds: array<vec2<f32>>;
+
+const TABLE_LEVEL: u32 = 5u; // miroir de bounds.rs
+
+fn table_bound(node: vec4<u32>, level: u32) -> vec2<f32> {
+    let table_level = min(level, TABLE_LEVEL);
+    let shift = level - table_level;
+    let n = 1u << table_level;
+    let offset = 6u * ((1u << (2u * table_level)) - 1u) / 3u;
+    let face = node.x & 0xffu;
+    return height_bounds[offset + face * n * n + (node.z >> shift) * n + (node.y >> shift)];
+}
+
+const CAP_ANGLE_MARGIN: f32 = 1e-5; // miroir de lod.rs
+const SENTINEL: u32 = 0xffffffffu;
+const FINE_INDEX_COUNT: u32 = 24576u; // 64 × 64 quads × 6
+const COARSE_INDEX_COUNT: u32 = 6144u; // 32 × 32 quads × 6, à la suite dans le même index buffer
+
+@compute @workgroup_size(1)
+fn init() {
+    atomicStore(&queue.tail, 8u);
+    queue.begin = 0u;
+    queue.end = 8u;
+    atomicStore(&queue.overflow, 0u);
+    atomicStore(&queue.culled_frustum, 0u);
+    atomicStore(&queue.culled_horizon, 0u);
+    atomicStore(&queue.tested, 0u);
+    for (var level = 0u; level < 24u; level++) {
+        atomicStore(&queue.drawn_per_level[level], 0u);
+    }
+    for (var face = 0u; face < 6u; face++) {
+        queue.nodes[face] = vec4<u32>(face, 0u, 0u, 0u);
+    }
+    // Remplissage : la file avance par paquets de 4, la capacité est un multiple de 4.
+    queue.nodes[6] = vec4<u32>(SENTINEL);
+    queue.nodes[7] = vec4<u32>(SENTINEL);
+    draw.fine.index_count = FINE_INDEX_COUNT;
+    atomicStore(&draw.fine.instance_count, 0u);
+    draw.fine.first_index = 0u;
+    draw.fine.base_vertex = 0;
+    draw.fine.first_instance = 0u;
+    draw.coarse.index_count = COARSE_INDEX_COUNT;
+    atomicStore(&draw.coarse.instance_count, 0u);
+    draw.coarse.first_index = FINE_INDEX_COUNT;
+    draw.coarse.base_vertex = 0;
+    draw.coarse.first_instance = 0u;
+    dispatch_args.x = 1u;
+    dispatch_args.y = 1u;
+    dispatch_args.z = 1u;
+}
+
+@compute @workgroup_size(1)
+fn prepare() {
+    queue.begin = queue.end;
+    queue.end = min(atomicLoad(&queue.tail), planet.node_capacity);
+    dispatch_args.x = (queue.end - queue.begin + 63u) / 64u;
+    dispatch_args.y = 1u;
+    dispatch_args.z = 1u;
+    if atomicLoad(&draw.fine.instance_count) > planet.tile_capacity {
+        atomicStore(&draw.fine.instance_count, planet.tile_capacity);
+    }
+    if atomicLoad(&draw.coarse.instance_count) > planet.tile_capacity {
+        atomicStore(&draw.coarse.instance_count, planet.tile_capacity);
+    }
+}
+
+fn frustum_plane(m: mat4x4<f32>, index: u32) -> vec4<f32> {
+    let r0 = vec4<f32>(m[0][0], m[1][0], m[2][0], m[3][0]);
+    let r1 = vec4<f32>(m[0][1], m[1][1], m[2][1], m[3][1]);
+    let r2 = vec4<f32>(m[0][2], m[1][2], m[2][2], m[3][2]);
+    let r3 = vec4<f32>(m[0][3], m[1][3], m[2][3], m[3][3]);
+    var p: vec4<f32>;
+    switch index {
+        case 0u: { p = r3 + r0; }
+        case 1u: { p = r3 - r0; }
+        case 2u: { p = r3 + r1; }
+        case 3u: { p = r3 - r1; }
+        default: { p = r3 - r2; } // proche (reverse-Z) ; plan lointain infini : aucun
+    }
+    return p / length(p.xyz);
+}
+
+fn in_frustum(center: vec3<f32>, radius: f32) -> bool {
+    for (var i = 0u; i < 5u; i++) {
+        let p = frustum_plane(frame.view_proj, i);
+        if dot(p.xyz, center) + p.w < -radius {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Test d'horizon conservateur (voir lod.rs::horizon_occluded), en coordonnées relatives caméra.
+fn horizon_occluded(center_rel: vec3<f32>, radius: f32) -> bool {
+    let camera = planet.lod_camera_high.xyz + planet.lod_camera_low.xyz;
+    let distance = length(camera);
+    let r_min = planet.occluder_radius_m;
+    if distance <= r_min {
+        return false;
+    }
+    let n = camera / distance;
+    // dot(centre_planète, n) + rayon < r_min²/|C|  ⇔  dot(centre_rel, n) + rayon < (r_min − |C|)(r_min + |C|)/|C|
+    if dot(center_rel, n) + radius >= (r_min - distance) * (r_min + distance) / distance {
+        return false;
+    }
+    let sin_a = r_min / distance;
+    let cos_a = sqrt((distance - r_min) * (distance + r_min)) / distance;
+    let along = -dot(center_rel, n);
+    let perp = length(cross(center_rel, n));
+    return along > 0.0 && along * sin_a - perp * cos_a >= radius;
+}
+
+// Affinage par calotte (voir lod.rs::cap_occluded).
+fn cap_occluded(dir_center: vec3<f32>, chord: f32, h_max: f32) -> bool {
+    let camera = planet.lod_camera_high.xyz + planet.lod_camera_low.xyz;
+    let distance = length(camera);
+    let r_min = planet.occluder_radius_m;
+    if distance <= r_min {
+        return false;
+    }
+    let angle = acos(clamp(dot(camera / distance, dir_center), -1.0, 1.0));
+    let cap_angle = 2.0 * asin(0.5 * chord);
+    let r_max = max(planet.radius_m + h_max, r_min);
+    let limit = acos(r_min / distance) + acos(r_min / r_max);
+    return angle - cap_angle - CAP_ANGLE_MARGIN > limit;
+}
+
+fn emit(node: vec4<u32>, level: u32, fully_morphed: bool) {
+    var slot: u32;
+    if fully_morphed {
+        slot = atomicAdd(&draw.coarse.instance_count, 1u);
+    } else {
+        slot = atomicAdd(&draw.fine.instance_count, 1u);
+    }
+    if slot < planet.tile_capacity {
+        tiles[slot + select(0u, planet.tile_capacity, fully_morphed)] = node;
+        atomicAdd(&queue.drawn_per_level[min(level, 23u)], 1u);
+    } else {
+        atomicAdd(&queue.overflow, 1u);
+    }
+}
+
+@compute @workgroup_size(64)
+fn select_nodes(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = queue.begin + id.x;
+    if index >= queue.end {
+        return;
+    }
+    let node = queue.nodes[index];
+    if node.x == SENTINEL {
+        return;
+    }
+    atomicAdd(&queue.tested, 1u);
+    let level = node.x >> 8u;
+
+    // Volume englobant (identique à lod.rs::tile_bound), relatif à l'ancrage dir_c·R.
+    let dir_c = tile_dir(node, 32u, 32u);
+    let c0 = tile_dir(node, 0u, 0u);
+    let c1 = tile_dir(node, TILE_QUADS, 0u);
+    let c2 = tile_dir(node, 0u, TILE_QUADS);
+    let c3 = tile_dir(node, TILE_QUADS, TILE_QUADS);
+    let chord = max(max(length(c0 - dir_c), length(c1 - dir_c)), max(length(c2 - dir_c), length(c3 - dir_c)));
+    let h_center = height(dir_c);
+    let delta = variation_bound(chord);
+    let table = table_bound(node, level);
+    let h_min = max(max(h_center - delta, -planet.amplitude_m), table.x);
+    let h_max = min(min(h_center + delta, planet.amplitude_m), table.y);
+    let h_mid = 0.5 * (h_min + h_max);
+    let center_local = dir_c * h_mid;
+    var radius = h_mid - h_min;
+    radius = max(radius, length(local_position(c0, dir_c, h_min) - center_local));
+    radius = max(radius, length(local_position(c0, dir_c, h_max) - center_local));
+    radius = max(radius, length(local_position(c1, dir_c, h_min) - center_local));
+    radius = max(radius, length(local_position(c1, dir_c, h_max) - center_local));
+    radius = max(radius, length(local_position(c2, dir_c, h_min) - center_local));
+    radius = max(radius, length(local_position(c2, dir_c, h_max) - center_local));
+    radius = max(radius, length(local_position(c3, dir_c, h_min) - center_local));
+    radius = max(radius, length(local_position(c3, dir_c, h_max) - center_local));
+    // Marge d'arrondi f32 (ancrage et positions locales).
+    radius = radius * 1.0001 + 1.0;
+
+    let anchor = anchor_relative(dir_c, planet.lod_camera_high.xyz, planet.lod_camera_low.xyz);
+    let center_rel = anchor + center_local;
+
+    if !in_frustum(center_rel, radius) {
+        atomicAdd(&queue.culled_frustum, 1u);
+        return;
+    }
+    if horizon_occluded(center_rel, radius) || cap_occluded(dir_c, chord, h_max) {
+        atomicAdd(&queue.culled_horizon, 1u);
+        return;
+    }
+
+    let nearest = length(center_rel) - radius;
+    if level < planet.max_level && (level < MIN_CULL_LEVEL || nearest < lod_range(level + 1u)) {
+        let base = atomicAdd(&queue.tail, 4u);
+        if base < planet.node_capacity {
+            let face = node.x & 0xffu;
+            let child = face | ((level + 1u) << 8u);
+            queue.nodes[base] = vec4<u32>(child, node.y * 2u, node.z * 2u, 0u);
+            queue.nodes[base + 1u] = vec4<u32>(child, node.y * 2u + 1u, node.z * 2u, 0u);
+            queue.nodes[base + 2u] = vec4<u32>(child, node.y * 2u, node.z * 2u + 1u, 0u);
+            queue.nodes[base + 3u] = vec4<u32>(child, node.y * 2u + 1u, node.z * 2u + 1u, 0u);
+            return;
+        }
+        // File pleine : on dessine ce nœud au niveau courant (signalé dans les statistiques).
+        atomicAdd(&queue.overflow, 1u);
+    }
+    // Tout le volume au-delà de lod_range(niveau) : morph = 1 en chaque sommet, géométrie de la grille parente.
+    emit(node, level, level > 0u && nearest >= lod_range(level));
+}
