@@ -35,6 +35,11 @@ SandboxOdyssey-3D sert de référence de **ton** (pas de conception) (analyse : 
      reliefs près du rivage, écume (cf. prototype T1.6).
    - **Détail** : collines et vallons à basse fréquence, séparés du signal de forme ; amplitude et pente bornées par
      biome pour que le détail ne casse jamais la silhouette.
+   - **Fond marin conçu comme une vraie géographie** : talus continentaux, fosses aux subductions, dorsales aux
+     frontières divergentes, plaines abyssales, canyons — arrondis comme le reste. `water_fraction` est un paramètre
+     artistique sur **toute la plage 0–1** (décision du propriétaire) : à 0 % la planète est sèche et l'ancien fond marin
+     doit être beau et lisible (canyons, crevasses) ; à 100 % c'est une planète océan ; entre les deux, archipels
+     (≈ 0,85–0,95) ou mers intérieures (≈ 0,2–0,4). Niveau de la mer par percentile, écart mesuré ≤ ± 2 %.
    - Chaque couche expose ses champs (plaques, distance aux frontières, distance côte, biome) pour l'éclairage, l'eau,
      les nuages (P3), les biomes et les civilisations (P5).
 
