@@ -12,7 +12,8 @@ Référence : `docs/TESS_Cahier_des_charges_v3.pdf` (texte : `docs/cahier_v3.txt
 - Lis les `README.md` des autres crates plutôt que leur code.
 
 ## Périmètre
-- Un agent = une branche + un worktree + ses dossiers autorisés (listés dans le ticket).
+- Un agent = une branche + un worktree + ses dossiers autorisés (listés dans le ticket). Le rapport
+  `docs/tickets/reports/<ticket>.md` est **toujours** autorisé, en plus de ces dossiers.
 - **Ne jamais modifier un fichier hors de son périmètre.** Besoin d'un changement ailleurs → le signaler dans le
   rapport (« ticket demandé pour <agent> »), ne pas le faire.
 - Changement d'API partagée (`docs/contracts/`) : ADR → validation D1 → seulement ensuite le code.
