@@ -1,0 +1,64 @@
+// planet.generate (suite) : table des bornes d'altitude affichée par tuile, niveaux 0..TABLE_LEVEL, par réduction
+// min/max exacte des texels de la cubemap (les sommets sont des interpolations bilinéaires de ces texels).
+// Composé après common.wgsl. Disposition : voir bounds.rs::table_index.
+
+@group(1) @binding(1) var height_tex: texture_2d_array<f32>;
+@group(1) @binding(2) var<storage, read_write> bounds: array<vec2<f32>>;
+
+const TABLE_LEVEL: u32 = 7u; // miroir de bounds.rs
+// Marge (m) : arrondis de la face canonique (atan) aux arêtes de tuile.
+const BOUNDS_SLACK: f32 = 0.5;
+
+fn table_offset(level: u32) -> u32 {
+    return 6u * ((1u << (2u * level)) - 1u) / 3u;
+}
+
+@compute @workgroup_size(64)
+fn reduce_leaves(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = 1u << TABLE_LEVEL;
+    let index = id.x;
+    if index >= 6u * n * n {
+        return;
+    }
+    let face = index / (n * n);
+    let y = (index / n) % n;
+    let x = index % n;
+    let cells = HEIGHT_CELLS >> TABLE_LEVEL;
+    var lo = 3.0e38;
+    var hi = -3.0e38;
+    for (var j = y * cells; j <= (y + 1u) * cells; j++) {
+        for (var i = x * cells; i <= (x + 1u) * cells; i++) {
+            let h = displayed_height(textureLoad(height_tex, vec2<u32>(i, j), face, 0).r);
+            lo = min(lo, h);
+            hi = max(hi, h);
+        }
+    }
+    bounds[table_offset(TABLE_LEVEL) + index] = vec2<f32>(lo - BOUNDS_SLACK, hi + BOUNDS_SLACK);
+}
+
+// Un seul groupe : agrège les niveaux TABLE_LEVEL − 1 → 0 (barrière entre niveaux).
+@compute @workgroup_size(256)
+fn reduce_parents(@builtin(local_invocation_index) lane: u32) {
+    for (var level = TABLE_LEVEL; level > 0u; level--) {
+        let parent = level - 1u;
+        let n = 1u << parent;
+        let count = 6u * n * n;
+        for (var index = lane; index < count; index += 256u) {
+            let face = index / (n * n);
+            let y = (index / n) % n;
+            let x = index % n;
+            let child = 2u * n;
+            let base = table_offset(level) + face * child * child;
+            let a = bounds[base + (2u * y) * child + 2u * x];
+            let b = bounds[base + (2u * y) * child + 2u * x + 1u];
+            let c = bounds[base + (2u * y + 1u) * child + 2u * x];
+            let d = bounds[base + (2u * y + 1u) * child + 2u * x + 1u];
+            bounds[table_offset(parent) + index] = vec2<f32>(
+                min(min(a.x, b.x), min(c.x, d.x)),
+                max(max(a.y, b.y), max(c.y, d.y)),
+            );
+        }
+        storageBarrier();
+        workgroupBarrier();
+    }
+}

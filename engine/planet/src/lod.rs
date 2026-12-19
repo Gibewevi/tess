@@ -4,7 +4,6 @@
 //! Cette version sert aux tests (couverture, écart de niveaux, conservativité du culling) et aux mesures.
 use crate::bounds::HeightTable;
 use crate::cube::{face_uv_to_dir, grid_coord, FACE_COUNT, TILE_QUADS};
-use crate::noise::{height, ReliefParams};
 use glam::{DMat4, DVec3, DVec4};
 use std::collections::VecDeque;
 use tess_world::TileKey;
@@ -18,7 +17,6 @@ pub const MIN_CULL_LEVEL: u32 = 4;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LodParams {
     pub radius_m: f64,
-    pub relief: ReliefParams,
     /// Rapport distance de subdivision / taille nominale de tuile. ≥ 2,5 (voir `crack_free_ratio`).
     pub lod_factor: f64,
     pub max_level: u32,
@@ -30,7 +28,6 @@ impl Default for LodParams {
     fn default() -> Self {
         Self {
             radius_m: crate::DEFAULT_RADIUS_KM * 1_000.0,
-            relief: ReliefParams::default(),
             lod_factor: 6.0,
             max_level: 12,
             morph_ratio: 0.3,
@@ -39,12 +36,9 @@ impl Default for LodParams {
 }
 
 impl LodParams {
-    /// Rayon de la sphère occultante : point le plus bas du relief (table des bornes), à défaut `R − amplitude`.
-    pub fn occluder_radius(&self, table: Option<&HeightTable>) -> f64 {
-        let lowest = table.map_or(-f64::from(self.relief.amplitude_m), |t| {
-            f64::from(t.min_height())
-        });
-        self.radius_m + lowest
+    /// Rayon de la sphère occultante : point le plus bas du relief affiché (table des bornes).
+    pub fn occluder_radius(&self, table: &HeightTable) -> f64 {
+        self.radius_m + f64::from(table.min_height()).min(0.0)
     }
 
     /// Taille nominale (longueur d'arc d'arête) d'une tuile au niveau `level`.
@@ -108,25 +102,16 @@ pub fn tile_corner_dirs(key: TileKey) -> [DVec3; 4] {
 }
 
 /// Sphère englobante conservatrice : les arêtes de tuile sont des grands cercles, donc le point le plus éloigné
-/// du centre est un coin ; l'altitude est bornée par `h(centre) ± variation_bound(corde max)`, intersecté avec
-/// la table des bornes ([`HeightTable`]) quand elle est fournie.
-pub fn tile_bound(key: TileKey, params: &LodParams, table: Option<&HeightTable>) -> TileBound {
+/// du centre est un coin ; l'altitude est bornée par la table des bornes ([`HeightTable`]).
+pub fn tile_bound(key: TileKey, params: &LodParams, table: &HeightTable) -> TileBound {
     let center_dir = tile_center_dir(key);
     let corners = tile_corner_dirs(key);
     let chord = corners
         .iter()
         .map(|c| (*c - center_dir).length())
         .fold(0.0, f64::max);
-    let amplitude = f64::from(params.relief.amplitude_m);
-    let h_center = f64::from(height(center_dir.as_vec3(), &params.relief));
-    let delta = f64::from(params.relief.variation_bound(chord as f32));
-    let mut h_min = (h_center - delta).max(-amplitude);
-    let mut h_max = (h_center + delta).min(amplitude);
-    if let Some(table) = table {
-        let [lo, hi] = table.get(key);
-        h_min = h_min.max(f64::from(lo));
-        h_max = h_max.min(f64::from(hi));
-    }
+    let [lo, hi] = table.get(key);
+    let (h_min, h_max) = (f64::from(lo), f64::from(hi));
     let r_lo = params.radius_m + h_min;
     let r_hi = params.radius_m + h_max;
     let r_mid = 0.5 * (r_lo + r_hi);
@@ -263,7 +248,7 @@ pub fn select_tiles(
     camera: DVec3,
     culling: Culling<'_>,
     params: &LodParams,
-    table: Option<&HeightTable>,
+    table: &HeightTable,
 ) -> Selection {
     let mut selection = Selection::default();
     let mut queue: VecDeque<TileKey> = (0..FACE_COUNT)
@@ -309,35 +294,42 @@ pub fn select_tiles(
     selection
 }
 
-/// Altitude CPU (f64) au-dessus du rayon nominal, pour l'interface `PlanetSurfaceProvider`.
-pub fn height_at(dir: DVec3, params: &ReliefParams) -> f64 {
-    f64::from(height(dir.normalize().as_vec3(), params))
-}
-
 /// Vérifie la condition d'absence de fissure de CDLOD pour une tuile de niveau ≥ 1 : diamètre englobant
 /// ≤ (1 − morph_ratio) · range(level). Renvoie le rapport diamètre / borne admissible (≤ 1 attendu).
-pub fn crack_free_ratio(key: TileKey, params: &LodParams, table: Option<&HeightTable>) -> f64 {
+pub fn crack_free_ratio(key: TileKey, params: &LodParams, table: &HeightTable) -> f64 {
     let bound = tile_bound(key, params, table);
     let level = u32::from(key.level);
     2.0 * bound.radius / ((1.0 - params.morph_ratio) * params.range(level))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cube::dir_to_face_uv;
+    use crate::terrain::{Terrain, TerrainParams};
     use std::collections::HashSet;
     use std::f64::consts::PI;
+    use std::sync::{Arc, OnceLock};
 
-    fn table(params: &LodParams) -> HeightTable {
-        HeightTable::build(&params.relief)
+    /// Table de bornes du relief de référence (seed 1, mer plate), partagée entre tests.
+    pub(crate) fn shared_table() -> &'static HeightTable {
+        static TABLE: OnceLock<HeightTable> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let terrain = Arc::new(Terrain::generate(TerrainParams::default()));
+            HeightTable::build(terrain, LodParams::default().radius_m as f32, true)
+        })
+    }
+
+    fn table(_: &LodParams) -> &'static HeightTable {
+        shared_table()
     }
 
     fn params() -> LodParams {
-        LodParams {
-            relief: ReliefParams::for_planet(1, LodParams::default().radius_m, 1.0),
-            ..LodParams::default()
-        }
+        LodParams::default()
+    }
+
+    fn height_at(dir: DVec3, table: &HeightTable) -> f64 {
+        f64::from(table.displayed_height(dir.normalize().as_vec3()))
     }
 
     fn key_containing(dir: DVec3, level: u8) -> TileKey {
@@ -362,7 +354,7 @@ mod tests {
 
     fn camera_at_altitude(altitude_m: f64, params: &LodParams) -> DVec3 {
         let dir = DVec3::new(0.3, 0.8, 0.5).normalize();
-        let ground = height_at(dir, &params.relief).max(0.0);
+        let ground = height_at(dir, shared_table()).max(0.0);
         dir * (params.radius_m + ground + altitude_m)
     }
 
@@ -379,7 +371,7 @@ mod tests {
                     horizon: false,
                 },
                 &params,
-                Some(&table),
+                table,
             );
             assert!((selection.area_fraction() - 1.0).abs() < 1e-9);
             let set: HashSet<TileKey> = selection.tiles.iter().copied().collect();
@@ -405,7 +397,7 @@ mod tests {
                 horizon: false,
             },
             &params,
-            Some(&table),
+            table,
         );
         let set: HashSet<TileKey> = selection.tiles.iter().copied().collect();
         // Points de part et d'autre de chaque arête de tuile proche de la caméra.
@@ -447,8 +439,8 @@ mod tests {
             for face in 0..FACE_COUNT {
                 for (x, y) in [(0, 0), (n / 2, n / 2), (n - 1, 0), (n / 3, n / 5)] {
                     let key = TileKey { face, level, x, y };
-                    worst = worst.max(crack_free_ratio(key, &params, None));
-                    worst = worst.max(crack_free_ratio(key, &params, Some(&table)));
+                    worst = worst.max(crack_free_ratio(key, &params, table));
+                    worst = worst.max(crack_free_ratio(key, &params, table));
                 }
             }
         }
@@ -479,11 +471,11 @@ mod tests {
                 y: 0,
             },
         ] {
-            let bound = tile_bound(key, &params, Some(&table));
+            let bound = tile_bound(key, &params, table);
             for i in (0..=TILE_QUADS).step_by(4) {
                 for j in (0..=TILE_QUADS).step_by(4) {
                     let dir = tile_dir(key, i, j);
-                    let h = height_at(dir, &params.relief);
+                    let h = height_at(dir, table);
                     assert!(h >= bound.h_min - 1e-3 && h <= bound.h_max + 1e-3);
                     let p = dir * (params.radius_m + h);
                     assert!((p - bound.center).length() <= bound.radius * (1.0 + 1e-9));
@@ -596,7 +588,7 @@ mod tests {
                 horizon: true,
             },
             &params,
-            Some(&table),
+            table,
         );
         assert!(selection.culled_horizon > 0);
         assert!(selection.area_fraction() < 0.5);
@@ -641,7 +633,7 @@ mod tests {
                     horizon: false,
                 },
                 &params,
-                Some(&table),
+                table,
             );
             let culled = select_tiles(
                 camera,
@@ -650,7 +642,7 @@ mod tests {
                     horizon: true,
                 },
                 &params,
-                Some(&table),
+                table,
             );
             println!(
                 "{name}: candidates {} (aire 100 %), dessinées {} (aire {:.1} %), testés {}, frustum {}, horizon {}",

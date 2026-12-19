@@ -1,26 +1,27 @@
-// tess-planet : uniformes planète, cube-sphère et relief provisoire (miroir de cube.rs / noise.rs / lod.rs).
-// Fichier autonome (valide seul) ; les passes le concatènent après engine/render/src/shaders/frame.wgsl.
+// tess-planet : uniformes planète, cube-sphère, bruit de gradient (miroir de cube.rs / noise.rs / terrain.rs).
+// Fichier autonome (valide seul) ; les passes le concatènent (après engine/render/src/shaders/frame.wgsl pour les
+// passes qui lisent la caméra).
 
 struct PlanetUniforms {
     // Caméra de sélection LOD (repère planète, f64 découpé en deux f32) : figée quand la sélection est figée.
     lod_camera_high: vec4<f32>,
     lod_camera_low: vec4<f32>,
+    // Palette ArtParams (linéaire) : eau profonde, eau côtière, sable, plaine, hautes terres, roche, neige, libre.
+    palette: array<vec4<f32>, 8>,
     radius_m: f32,
-    amplitude_m: f32,
+    // R × exagération : altitude en mètres = fraction de R × height_scale_m.
+    height_scale_m: f32,
     occluder_radius_m: f32,
     lod_factor: f32,
-    base_frequency: f32,
-    gain: f32,
-    weight_sum: f32,
     morph_ratio: f32,
-    seed: u32,
-    octaves: u32,
     max_level: u32,
     node_capacity: u32,
     tile_capacity: u32,
-    preview: u32,
-    lipschitz: f32,
-    _pad: u32,
+    _reserved: u32,
+    hill_seed: u32,
+    // 1 : la mer est rendue comme une surface plate au niveau 0 (en attendant l'océan, A5).
+    flat_ocean: u32,
+    eval_count: u32,
 };
 
 @group(1) @binding(0)
@@ -32,6 +33,10 @@ const TILE_VERTICES: u32 = 65u;
 const MIN_CULL_LEVEL: u32 = 4u;
 const FRAC_PI_4: f32 = 0.78539816;
 const FRAC_PI_2: f32 = 1.5707964;
+// Cubemap d'altitude : 2048 cellules par arête de face, texels aux coins (2049², arêtes partagées).
+const HEIGHT_CELLS: u32 = 2048u;
+// Champs de surface (côte, frontière, montagne, humidité) : 1024 cellules (1025²).
+const FIELDS_CELLS: u32 = 1024u;
 
 // Axes (normale, u, v) des faces, convention cubemap wgpu (+X, -X, +Y, -Y, +Z, -Z).
 fn face_normal(face: u32) -> vec3<f32> {
@@ -77,6 +82,30 @@ fn face_uv_to_dir(face: u32, u: f32, v: f32) -> vec3<f32> {
     let b = tangent_adjust(v);
     let p = face_normal(face) + face_u_axis(face) * a + face_v_axis(face) * b;
     return p * inverseSqrt(1.0 + (a * a + b * b));
+}
+
+struct FaceUv {
+    face: u32,
+    uv: vec2<f32>,
+};
+
+// Face canonique et (u, v) d'une direction (miroir de terrain.rs::dir_to_face_uv_f32) : fonction de la seule
+// direction, donc identique pour deux sommets partagés.
+fn dir_to_face_uv(dir: vec3<f32>) -> FaceUv {
+    let a = abs(dir);
+    var face: u32;
+    if a.x >= a.y && a.x >= a.z {
+        face = select(1u, 0u, dir.x >= 0.0);
+    } else if a.y >= a.z {
+        face = select(3u, 2u, dir.y >= 0.0);
+    } else {
+        face = select(5u, 4u, dir.z >= 0.0);
+    }
+    let major = dot(dir, face_normal(face));
+    let k = 4.0 / 3.14159265;
+    let u = atan(dot(dir, face_u_axis(face)) / major) * k;
+    let v = atan(dot(dir, face_v_axis(face)) / major) * k;
+    return FaceUv(face, vec2<f32>(u, v));
 }
 
 // Coordonnée de face exacte d'un indice de sommet global (index < 2^24).
@@ -158,108 +187,11 @@ fn gradient_noise(p: vec3<f32>, seed: u32) -> f32 {
     return clamp(y0 + (y1 - y0) * w.z, -1.0, 1.0);
 }
 
-// Vecteur gradient correspondant à `grad` (pour les dérivées analytiques).
-fn grad_vector(hash: u32) -> vec3<f32> {
-    let h = hash & 15u;
-    let ex = vec3<f32>(1.0, 0.0, 0.0);
-    let ey = vec3<f32>(0.0, 1.0, 0.0);
-    let ez = vec3<f32>(0.0, 0.0, 1.0);
-    let u = select(ey, ex, h < 8u);
-    let v = select(select(ez, ex, h == 12u || h == 14u), ey, h < 4u);
-    return select(-u, u, (h & 1u) == 0u) + select(-v, v, (h & 2u) == 0u);
-}
+// ---- Altitude affichée ----
 
-// Bruit de gradient et sa dérivée analytique (xyz = gradient, w = valeur), même valeur que gradient_noise
-// aux arrondis près (non bornée : gradient nul hors de [-1, 1]).
-fn gradient_noise_d(p: vec3<f32>, seed: u32) -> vec4<f32> {
-    let cell = floor(p);
-    let f = p - cell;
-    let i = vec3<i32>(cell);
-    let u = fade(f);
-    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-    let hs = corner_hashes(i, seed);
-    let ga = grad_vector(hs.h000);
-    let gb = grad_vector(hs.h100);
-    let gc = grad_vector(hs.h010);
-    let gd = grad_vector(hs.h110);
-    let ge = grad_vector(hs.h001);
-    let gf = grad_vector(hs.h101);
-    let gg = grad_vector(hs.h011);
-    let gh = grad_vector(hs.h111);
-    let va = dot(ga, f);
-    let vb = dot(gb, f - vec3<f32>(1.0, 0.0, 0.0));
-    let vc = dot(gc, f - vec3<f32>(0.0, 1.0, 0.0));
-    let vd = dot(gd, f - vec3<f32>(1.0, 1.0, 0.0));
-    let ve = dot(ge, f - vec3<f32>(0.0, 0.0, 1.0));
-    let vf = dot(gf, f - vec3<f32>(1.0, 0.0, 1.0));
-    let vg = dot(gg, f - vec3<f32>(0.0, 1.0, 1.0));
-    let vh = dot(gh, f - vec3<f32>(1.0, 1.0, 1.0));
-    let k0 = vb - va;
-    let k1 = vc - va;
-    let k2 = ve - va;
-    let k3 = va - vb - vc + vd;
-    let k4 = va - vc - ve + vg;
-    let k5 = va - vb - ve + vf;
-    let k6 = -va + vb + vc - vd + ve - vf - vg + vh;
-    let value = va + u.x * k0 + u.y * k1 + u.z * k2 + u.x * u.y * k3 + u.y * u.z * k4 + u.z * u.x * k5
-        + u.x * u.y * u.z * k6;
-    var gradient = ga + u.x * (gb - ga) + u.y * (gc - ga) + u.z * (ge - ga)
-        + u.x * u.y * (ga - gb - gc + gd) + u.y * u.z * (ga - gc - ge + gg) + u.z * u.x * (ga - gb - ge + gf)
-        + u.x * u.y * u.z * (-ga + gb + gc - gd + ge - gf - gg + gh);
-    gradient += du * vec3<f32>(
-        k0 + u.y * k3 + u.z * k5 + u.y * u.z * k6,
-        k1 + u.z * k4 + u.x * k3 + u.z * u.x * k6,
-        k2 + u.x * k5 + u.y * k4 + u.x * u.y * k6,
-    );
-    if abs(value) > 1.0 {
-        return vec4<f32>(vec3<f32>(0.0), clamp(value, -1.0, 1.0));
-    }
-    return vec4<f32>(gradient, value);
-}
-
-// Altitude et gradient 3D (par unité de direction) : xyz = ∇h, w = h.
-fn height_d(dir: vec3<f32>) -> vec4<f32> {
-    var weight = 1.0;
-    var frequency = planet.base_frequency;
-    var sum = vec4<f32>(0.0);
-    var seed = planet.seed;
-    for (var octave = 0u; octave < planet.octaves; octave++) {
-        let n = gradient_noise_d(dir * frequency, seed);
-        sum += weight * vec4<f32>(n.xyz * frequency, n.w);
-        weight *= planet.gain;
-        frequency *= 2.0;
-        seed += 0x9E3779B9u;
-    }
-    return planet.amplitude_m * sum / planet.weight_sum;
-}
-
-// Altitude (m) au-dessus du rayon nominal, direction unitaire.
-fn height(dir: vec3<f32>) -> f32 {
-    var weight = 1.0;
-    var frequency = planet.base_frequency;
-    var sum = 0.0;
-    var seed = planet.seed;
-    for (var octave = 0u; octave < planet.octaves; octave++) {
-        sum += weight * gradient_noise(dir * frequency, seed);
-        weight *= planet.gain;
-        frequency *= 2.0;
-        seed += 0x9E3779B9u;
-    }
-    return planet.amplitude_m * sum / planet.weight_sum;
-}
-
-// Majorant de |h(p) - h(q)| pour |p - q| <= chord.
-fn variation_bound(chord: f32) -> f32 {
-    let norm = planet.amplitude_m / planet.weight_sum;
-    var weight = 1.0;
-    var frequency = planet.base_frequency;
-    var bound = 0.0;
-    for (var octave = 0u; octave < planet.octaves; octave++) {
-        bound += norm * weight * min(planet.lipschitz * frequency * chord, 2.0);
-        weight *= planet.gain;
-        frequency *= 2.0;
-    }
-    return bound;
+// Mer plate (en attendant l'océan) : les fonds sont rendus au niveau 0, leur profondeur colore l'eau.
+fn displayed_height(h: f32) -> f32 {
+    return select(h, max(h, 0.0), planet.flat_ocean != 0u);
 }
 
 // ---- LOD ----
