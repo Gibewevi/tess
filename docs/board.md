@@ -22,11 +22,12 @@ Sortie attendue : S01 qui retrouve le ton de l'illustration. Répartition des mo
 |---|---|---|---|---|---|
 | ADR-004 | Descripteur v1, ressources partagées, FrameUniforms | D1 + AR1/2/3 | Claude / 4 | — | ✅ Accepté |
 | — | `docs/rendering.md` (AR2), `docs/procedural.md` (AR3) | AR2, AR3 | Claude / 4 | — | ✅ Accepté |
-| T1.0c | CI sans rendu logiciel | A9 | Claude / 1 | — | 🔄 En cours |
-| T1.0b | PlanetDescriptor v1 | A7 | Codex / 1 | ADR-004 | ⏳ Prêt |
-| T1.0a | Blackboard, FrameUniforms, DebugView, pipeline viewer | A1 | Codex / 2 | ADR-004 | ⏳ Prêt |
-| T1.5 | Prototype nuages isolés | A4 | Claude / 4 | — | ⏳ Prêt |
-| T1.6 | Prototype rivage | A5 | Claude / 3 | — | ⏳ Prêt |
+| T1.0c | CI sans rendu logiciel | A9 | Claude / 1 | — | ✅ Fusionné |
+| T1.0d | CI plus rapide | A9 | Claude / 1 | — | ✅ Fusionné |
+| T1.0b | PlanetDescriptor v1 | A7 | Codex (codex exec) / 1 | ADR-004 | ✅ Fusionné (1er essai) |
+| T1.0a | Blackboard, FrameUniforms, DebugView, pipeline viewer | A1 | Codex (codex exec) / 2 | ADR-004 | 🔄 En cours |
+| T1.5 | Prototype nuages isolés | A4 | Claude / 4 | — | 🔄 En cours |
+| T1.6 | Prototype rivage | A5 | Claude / 3 | — | ✅ Fusionné |
 | T1.1 | Cube-sphère + CDLOD + culling d'horizon | A2 | Claude / 3 | T1.0a/b | 📋 Backlog |
 | T1.4 | HDR + tone mapping AgX | A6 | Claude / 3 | T1.0a | 📋 Backlog |
 | T1.2 | Relief v0 + couleurs | A2 | Claude / 3 | T1.1 | 📋 Backlog |
@@ -52,3 +53,4 @@ triangle + capture déterministe + rapport de perf.
 - 2026-12-19 : T0.5 : 3 arrêts prématurés de Codex, dont un seul en exécution → réattribué à Claude. Bilan P0 Codex : T0.3 et T0.2 réussis, T0.1 en 3 essais, T0.4 et T0.5 réattribués. À examiner en rétrospective (répartition des modèles, §11.3).
 - 2026-12-19 : T0.5 fusionné. **Tous les tickets P0 sont fusionnés.** Suites notées : échec d'écriture PNG à remonter dans l'UI ; passe egui hors graphe (pas de timestamp GPU). Démo P0 à présenter au propriétaire.
 - 2026-12-19 : **P0 validé par le propriétaire.** Rétrospective P0 (`docs/studio/retro-P0.md`), ADR-004, architecture rendu/procédural, tickets P1 écrits.
+- 2026-12-19 : le plugin Codex tronquait les tâches ; `codex exec` direct fonctionne (T1.0b du 1er coup). T1.6 prototype rivage fusionné (images dans prototypes/shore/out). Suite AR2 : ressource partagée « distance au rivage » à ajouter à rendering.md avant P4.
