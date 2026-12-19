@@ -2,23 +2,28 @@
 //!
 //! Scène synthétique : dégradé horizontal de luminance 1e-3 → 1e5 (log), 6 bandes de teintes. Au-delà de
 //! 65 504 (max f16), `scene.color` contient +inf : le pipeline doit rester propre (blanc, pas de NaN/noir).
+//! `scene.depth` : le quart gauche (colonnes sombres) est du ciel (profondeur 0), le reste de la surface.
 use glam::{DQuat, DVec3, Mat4, UVec2, Vec2, Vec3};
 use std::{cell::Cell, sync::mpsc};
 use tess_post::{
     agx::{agx, display_to_linear},
-    exposure, AgxLook, PostControls, PostProcess, PostTarget,
+    exposure, AgxLook, PostControls, PostProcess, PostSettings, PostTarget,
 };
 use tess_render::{
     ExposureMode, FrameContext, GraphBuilder, ImportedTexture, PassContext, PassKind,
-    QualityPreset, RenderFeature, RenderGraph, ResourceId, TextureDesc, TimestampProfiler,
+    QualityPreset, RenderFeature, RenderGraph, ResolvedResource, ResourceId, TextureDesc,
+    TimestampProfiler,
 };
 use tess_world::{CameraState, StarLight};
 
 const TARGET: &str = "test-target";
+const DEPTH_PASS: &str = "hdr-gradient.depth";
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const MIN_LOG10: f32 = -3.0;
 const MAX_LOG10: f32 = 5.0;
 const BANDS: u32 = 6;
+/// Colonnes de ciel (profondeur 0) : `x < width / SKY_DIVISOR`.
+const SKY_DIVISOR: u32 = 4;
 const TINTS: [[f32; 3]; 6] = [
     [1.0, 1.0, 1.0],
     [1.0, 0.05, 0.03],
@@ -50,6 +55,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let tint = tints[id.y * 6u / size.y];
     let color = tint * (luminance / dot(tint, vec3<f32>(0.2126, 0.7152, 0.0722)));
     textureStore(output_texture, vec2<i32>(id.xy), vec4<f32>(color, 1.0));
+}
+"#;
+
+// Profondeur : quad du quart gauche exclu → reste à 0 (ciel), ailleurs 1 (surface, reverse-Z).
+const DEPTH_WGSL: &str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-0.5, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-0.5, 1.0),
+    );
+    return vec4<f32>(corners[index], 1.0, 1.0);
 }
 "#;
 
@@ -97,7 +114,9 @@ fn gpu() -> Option<Gpu> {
 
 struct HdrGradient {
     output: Cell<Option<ResourceId>>,
+    depth: Cell<Option<ResourceId>>,
     pipeline: wgpu::ComputePipeline,
+    depth_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     width: u32,
     height: u32,
@@ -135,9 +154,37 @@ impl HdrGradient {
             compilation_options: Default::default(),
             cache: None,
         });
+        let depth_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hdr-gradient-depth-shader"),
+            source: wgpu::ShaderSource::Wgsl(DEPTH_WGSL.into()),
+        });
+        let depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hdr-gradient-depth-pipeline"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &depth_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
         Self {
             output: Cell::new(None),
+            depth: Cell::new(None),
             pipeline,
+            depth_pipeline,
             layout,
             width,
             height,
@@ -163,9 +210,49 @@ impl RenderFeature for HdrGradient {
         self.output.set(Some(output));
         let pass = graph.add_pass(self.name(), PassKind::Compute, false);
         graph.write(pass, output);
+        let depth = graph.create_shared(
+            "scene.depth",
+            TextureDesc::new(
+                self.width,
+                self.height,
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
+        );
+        self.depth.set(Some(depth));
+        let depth_pass = graph.add_pass(DEPTH_PASS, PassKind::Render, false);
+        graph.write(depth_pass, depth);
     }
 
     fn execute(&self, context: &mut PassContext<'_, '_>) {
+        if context.pass_name == DEPTH_PASS {
+            let resources = context.resources;
+            let Some(ResolvedResource::Texture(view)) =
+                resources.get(self.depth.get().expect("déclarée").0)
+            else {
+                panic!("profondeur non résolue");
+            };
+            let mut pass = context
+                .encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(DEPTH_PASS),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            pass.set_pipeline(&self.depth_pipeline);
+            pass.draw(0..6, 0..1);
+            return;
+        }
         let view = context
             .texture_view(self.output.get().expect("déclarée"))
             .expect("résolue");
@@ -202,8 +289,9 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(gpu: &Gpu, width: u32, height: u32) -> Self {
+    fn new(gpu: &Gpu, width: u32, height: u32, settings: PostSettings) -> Self {
         let controls = PostControls::default();
+        controls.set_settings(settings);
         let post = PostProcess::new(
             &gpu.device,
             PostTarget {
@@ -387,7 +475,17 @@ fn hdr_gradient_is_tone_mapped_smoothly_with_stable_auto_exposure() {
         return;
     };
     let (width, height) = (1024, 32 * BANDS);
-    let mut harness = Harness::new(&gpu, width, height);
+    // Mesure neutre (uniforme, ciel compté comme la surface, sans protection ni biais) : vérifie le chemin
+    // histogramme/percentiles/adaptation T1.4 ; la pondération est vérifiée par le test suivant.
+    let neutral = PostSettings {
+        centre_edge_weight: 1.0,
+        sky_weight: 1.0,
+        space_floor_log2: -100.0,
+        highlight_fraction: 0.0,
+        meter_bias_ev: 0.0,
+        ..PostSettings::default()
+    };
+    let mut harness = Harness::new(&gpu, width, height, neutral);
     let auto = ExposureMode::Auto {
         compensation_ev: 0.0,
     };
@@ -515,7 +613,7 @@ fn post_passes_gpu_cost_at_1440p() {
         eprintln!("aucun GPU matériel : test sauté");
         return;
     };
-    let mut harness = Harness::new(&gpu, 2560, 1440);
+    let mut harness = Harness::new(&gpu, 2560, 1440, PostSettings::default());
     let mut profiler = TimestampProfiler::new(&gpu.device, &gpu.queue);
     if !profiler.is_available() {
         eprintln!("timestamps GPU indisponibles : mesure sautée");
@@ -558,4 +656,88 @@ fn post_passes_gpu_cost_at_1440p() {
         println!("{name} : médiane {median:.4} ms (2560x1440)");
     }
     println!("post total : {total:.4} ms");
+}
+
+#[test]
+fn weighted_metering_matches_cpu_reference() {
+    let Some(gpu) = gpu() else {
+        eprintln!("aucun GPU matériel : test sauté");
+        return;
+    };
+    let (width, height) = (1024, 32 * BANDS);
+    let settings = PostSettings {
+        // Seuil spatial dans la plage du quart gauche (1e-3 → 1e-1 cd/m²) : une partie du ciel compte.
+        space_floor_log2: -5.0,
+        // Au-delà de 65 504, le stockage f16 donne +inf ou 65 504 selon le pilote (et les teintes saturées
+        // débordent dès ~8 000 cd/m²) : avec un budget de 20 %, la coupure (~2 500 cd/m²) reste en deçà.
+        highlight_fraction: 0.2,
+        ..PostSettings::default()
+    };
+    let mut harness = Harness::new(&gpu, width, height, settings);
+    let auto = ExposureMode::Auto {
+        compensation_ev: 0.0,
+    };
+    for _ in 0..8 {
+        harness.run_frame(&gpu, auto);
+    }
+    let gpu_readout = harness.controls.readout().expect("mesure relue");
+
+    let range = settings.max_log2 - settings.min_log2;
+    let size = Vec2::new(width as f32, height as f32);
+    let mut meter = [0u32; exposure::HISTOGRAM_BINS];
+    let mut all = [0u32; exposure::HISTOGRAM_BINS];
+    for y in 0..height {
+        let band = (y * BANDS / height) as usize;
+        for x in 0..width {
+            let color = band_color(band, column_luminance(x, width));
+            let color = Vec3::select(color.cmpgt(Vec3::splat(65_504.0)), Vec3::INFINITY, color);
+            let lum = exposure::luminance(color);
+            let bin = exposure::luminance_bin(lum, settings.min_log2, range) as usize;
+            let centre = exposure::centre_weight(
+                Vec2::new(x as f32, y as f32),
+                size,
+                settings.centre_sigma,
+                settings.centre_edge_weight,
+            );
+            let is_sky = x < width / SKY_DIVISOR;
+            let weight = exposure::meter_weight(
+                lum,
+                is_sky,
+                centre,
+                settings.sky_weight,
+                settings.space_floor_log2,
+            );
+            meter[bin] += exposure::quantize_weight(weight);
+            all[bin] += 1;
+        }
+    }
+    let average = exposure::average_log2_luminance(
+        &meter,
+        settings.low_fraction,
+        settings.high_fraction,
+        settings.min_log2,
+        range,
+    )
+    .unwrap();
+    let meter_ev = exposure::ev100_from_log2_luminance(average) - settings.meter_bias_ev;
+    let highlight = exposure::highlight_log2_luminance(
+        &all,
+        width * height,
+        settings.highlight_fraction,
+        settings.min_log2,
+        range,
+    )
+    .map(|log2| exposure::highlight_ev100(log2, settings.highlight_max_ev));
+    let expected = exposure::target_ev100(meter_ev, highlight, 0.0);
+    println!(
+        "GPU : posemètre {:.3}, hautes lumières {:?}, cible {:.3} ; CPU : {meter_ev:.3}, {highlight:?}, {expected:.3}",
+        gpu_readout.meter_ev100, gpu_readout.highlight_ev100, gpu_readout.target_ev100
+    );
+    // Quantification f16 de scene.color : même tolérance que le test T1.4.
+    assert!((gpu_readout.meter_ev100 - meter_ev).abs() < 0.15);
+    let gpu_highlight = gpu_readout
+        .highlight_ev100
+        .expect("contrainte de hautes lumières");
+    assert!((gpu_highlight - highlight.unwrap()).abs() < 0.15);
+    assert!((gpu_readout.target_ev100 - expected).abs() < 0.15);
 }

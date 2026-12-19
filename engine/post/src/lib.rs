@@ -2,8 +2,10 @@
 //! écriture de l'image finale (`post.output`) dans la cible de présentation.
 //!
 //! Passes déclarées dans le graphe, dans l'ordre :
-//! 1. [`PASS_HISTOGRAM`] (compute) — histogramme log2 de la luminance de `scene.color` ;
-//! 2. [`PASS_EXPOSURE`] (compute, 1 groupe) — moyenne filtrée par percentiles, EV100 cible, adaptation ;
+//! 1. [`PASS_HISTOGRAM`] (compute) — histogrammes log2 de la luminance de `scene.color` : posemètre pondéré
+//!    (centre, surface/ciel/espace d'après `scene.depth`) et comptage brut (hautes lumières) ;
+//! 2. [`PASS_EXPOSURE`] (compute, 1 groupe) — moyenne filtrée par percentiles, protection des hautes
+//!    lumières, EV100 cible, adaptation ;
 //! 3. [`PASS_TONEMAP`] (plein écran) — exposition, AgX, encodage vers la cible importée.
 //!
 //! L'état d'exposition (EV100 courant) vit dans un buffer GPU persistant possédé par la feature : il survit
@@ -31,6 +33,8 @@ pub const PASS_EXPOSURE: &str = "post.exposure";
 pub const PASS_TONEMAP: &str = "post.tonemap";
 /// Ressource partagée lue (`docs/rendering.md`).
 pub const SCENE_COLOR: &str = "scene.color";
+/// Profondeur reverse-Z lue par le posemètre (0 = ciel/espace).
+pub const SCENE_DEPTH: &str = "scene.depth";
 
 const HISTOGRAM_WORKGROUP: u32 = 16;
 const STATE_SIZE: u64 = std::mem::size_of::<GpuExposureState>() as u64;
@@ -52,6 +56,20 @@ pub struct PostSettings {
     /// Plage de l'histogramme, en log2 de luminance (cd/m² dans les unités de scène).
     pub min_log2: f32,
     pub max_log2: f32,
+    /// Écart type de la pondération centrale, en demi-hauteurs d'image.
+    pub centre_sigma: f32,
+    /// Poids minimal loin du centre (1 = mesure uniforme).
+    pub centre_edge_weight: f32,
+    /// Poids des pixels de ciel (atmosphère) au-dessus du seuil spatial.
+    pub sky_weight: f32,
+    /// Seuil (log2 cd/m²) sous lequel un pixel de ciel est du fond spatial, exclu du posemètre.
+    pub space_floor_log2: f32,
+    /// Fraction de l'image la plus lumineuse protégée de la saturation (0 = protection coupée).
+    pub highlight_fraction: f32,
+    /// Exposition maximale de ces hautes lumières, en EV au-dessus du gris moyen 0,18.
+    pub highlight_max_ev: f32,
+    /// Éclaircissement appliqué au posemètre (calibrage de l'éclat par défaut, en EV).
+    pub meter_bias_ev: f32,
 }
 
 impl Default for PostSettings {
@@ -64,6 +82,13 @@ impl Default for PostSettings {
             high_fraction: 0.95,
             min_log2: -12.0,
             max_log2: 18.0,
+            centre_sigma: 0.6,
+            centre_edge_weight: 0.25,
+            sky_weight: 0.5,
+            space_floor_log2: 5.0,
+            highlight_fraction: 0.005,
+            highlight_max_ev: 4.0,
+            meter_bias_ev: 1.5,
         }
     }
 }
@@ -80,6 +105,10 @@ pub struct ExposureReadout {
     pub exposure: f32,
     /// Pixels non noirs comptés dans l'histogramme.
     pub pixel_count: u32,
+    /// EV100 proposé par le posemètre pondéré (biais compris, avant compensation).
+    pub meter_ev100: f32,
+    /// EV100 minimal imposé par la protection des hautes lumières (`None` : pas de contrainte).
+    pub highlight_ev100: Option<f32>,
 }
 
 #[derive(Default)]
@@ -112,7 +141,7 @@ impl PostControls {
     }
 }
 
-/// Paramètres uniformes communs aux trois passes (64 octets, std140).
+/// Paramètres uniformes communs aux trois passes (96 octets, std140).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct PostParams {
@@ -129,7 +158,14 @@ struct PostParams {
     compensation_ev: f32,
     look: u32,
     target_is_srgb: u32,
-    _pad: [u32; 2],
+    centre_sigma: f32,
+    centre_edge_weight: f32,
+    sky_weight: f32,
+    space_floor_log2: f32,
+    highlight_fraction: f32,
+    highlight_max_ev: f32,
+    meter_bias_ev: f32,
+    _pad: [u32; 3],
 }
 
 /// Miroir de `ExposureState` (WGSL).
@@ -142,7 +178,8 @@ struct GpuExposureState {
     exposure: f32,
     valid: u32,
     pixel_count: u32,
-    _pad: [u32; 2],
+    meter_ev100: f32,
+    highlight_ev100: f32,
 }
 
 type MapReceiver = mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>;
@@ -173,6 +210,7 @@ pub struct PostProcess {
     target: PostTarget,
     controls: PostControls,
     scene_id: Cell<Option<ResourceId>>,
+    depth_id: Cell<Option<ResourceId>>,
     target_id: Cell<Option<ResourceId>>,
     params_buffer: wgpu::Buffer,
     histogram_buffer: wgpu::Buffer,
@@ -264,6 +302,16 @@ impl PostProcess {
                 storage_entry(1, compute, false),
                 storage_entry(2, compute, false),
                 texture_entry(3, compute),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -359,7 +407,7 @@ impl PostProcess {
         let histogram_buffer = create_buffer(
             device,
             "post-histogram",
-            (exposure::HISTOGRAM_BINS * 4) as u64,
+            (exposure::HISTOGRAM_BINS * 2 * 4) as u64,
             wgpu::BufferUsages::STORAGE,
         );
         // wgpu initialise les buffers à zéro : `valid = 0` force la première mesure sans adaptation.
@@ -385,6 +433,7 @@ impl PostProcess {
             target,
             controls,
             scene_id: Cell::new(None),
+            depth_id: Cell::new(None),
             target_id: Cell::new(None),
             params_buffer,
             histogram_buffer,
@@ -422,7 +471,14 @@ impl PostProcess {
             compensation_ev,
             look: settings.look as u32,
             target_is_srgb: u32::from(self.target.format.is_srgb()),
-            _pad: [0; 2],
+            centre_sigma: settings.centre_sigma.max(1e-3),
+            centre_edge_weight: settings.centre_edge_weight.clamp(0.0, 1.0),
+            sky_weight: settings.sky_weight.clamp(0.0, 1.0),
+            space_floor_log2: settings.space_floor_log2,
+            highlight_fraction: settings.highlight_fraction.clamp(0.0, 1.0),
+            highlight_max_ev: settings.highlight_max_ev,
+            meter_bias_ev: settings.meter_bias_ev,
+            _pad: [0; 3],
         }
     }
 
@@ -457,6 +513,13 @@ impl PostProcess {
                         resource: wgpu::BindingResource::TextureView(
                             self.scene_view(context.resources),
                         ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(texture_view(
+                            context.resources,
+                            self.depth_id.get().expect("scene.depth déclarée"),
+                        )),
                     },
                 ],
             })
@@ -544,6 +607,9 @@ impl PostProcess {
                                 average_luminance: state.average_log2_luminance.exp2(),
                                 exposure: state.exposure,
                                 pixel_count: state.pixel_count,
+                                meter_ev100: state.meter_ev100,
+                                highlight_ev100: (state.highlight_ev100 > exposure::NO_EV * 0.5)
+                                    .then_some(state.highlight_ev100),
                             });
                         }
                     }
@@ -634,6 +700,7 @@ impl RenderFeature for PostProcess {
 
     fn declare(&self, graph: &mut GraphBuilder) {
         let scene = graph.shared(SCENE_COLOR);
+        let depth = graph.shared(SCENE_DEPTH);
         let target = graph.import_texture(
             self.target.name,
             TextureDesc::new(
@@ -644,9 +711,11 @@ impl RenderFeature for PostProcess {
             ),
         );
         self.scene_id.set(Some(scene));
+        self.depth_id.set(Some(depth));
         self.target_id.set(Some(target));
         let histogram = graph.add_pass(PASS_HISTOGRAM, PassKind::Compute, false);
         graph.read(histogram, scene);
+        graph.read(histogram, depth);
         // L'histogramme et l'état sont des buffers persistants hors graphe : dépendances explicites.
         let exposure = graph.add_pass(PASS_EXPOSURE, PassKind::Compute, false);
         graph.depends_on(exposure, histogram);
@@ -672,7 +741,7 @@ mod tests {
 
     #[test]
     fn gpu_struct_sizes_match_wgsl() {
-        assert_eq!(std::mem::size_of::<PostParams>(), 64);
+        assert_eq!(std::mem::size_of::<PostParams>(), 96);
         assert_eq!(std::mem::size_of::<GpuExposureState>(), 32);
     }
 
