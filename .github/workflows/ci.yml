@@ -6,9 +6,11 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
       TESS_COMMIT: ${{ github.sha }}
+      TESS_SKIP_GPU: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -31,9 +31,14 @@ pub struct HeadlessGpu {
 }
 
 impl HeadlessGpu {
-    /// Crée un contexte hors écran. `Ok(None)` si aucun adaptateur n'est disponible (CI sans GPU).
+    /// Crée un contexte hors écran. `Ok(None)` si aucun GPU utilisable : aucun adaptateur, adaptateur
+    /// logiciel (`DeviceType::Cpu`, WARP, llvmpipe…) ou `TESS_SKIP_GPU=1` (CI sans GPU).
     /// Respecte `TESS_BACKEND` (`vulkan` / `dx12`) comme `tess-gpu`.
     pub fn new() -> Result<Option<Self>> {
+        if std::env::var("TESS_SKIP_GPU").is_ok_and(|value| value == "1") {
+            eprintln!("TESS_SKIP_GPU=1 : rendu GPU sauté");
+            return Ok(None);
+        }
         let backend = std::env::var("TESS_BACKEND")
             .unwrap_or_default()
             .to_lowercase();
@@ -56,6 +61,14 @@ impl HeadlessGpu {
                 Ok(adapter) => adapter,
                 Err(_) => return Ok(None),
             };
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            eprintln!(
+                "adaptateur logiciel ({}) ignoré : traité comme absence de GPU",
+                info.name
+            );
+            return Ok(None);
+        }
         let features = adapter.features()
             & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
