@@ -51,8 +51,8 @@ impl AtmosphereModel {
         let mie_h = rayleigh_h * (EARTH_MIE_SCALE_HEIGHT_M / EARTH_RAYLEIGH_SCALE_HEIGHT_M);
         // Recalage d'échelle : épaisseur optique verticale β·H constante (ADR-005).
         let rayleigh_scale = params.density * EARTH_RAYLEIGH_SCALE_HEIGHT_M / rayleigh_h;
-        let mie_scale = params.density * (params.haze / REFERENCE_HAZE) * EARTH_MIE_SCALE_HEIGHT_M
-            / mie_h;
+        let mie_scale =
+            params.density * (params.haze / REFERENCE_HAZE) * EARTH_MIE_SCALE_HEIGHT_M / mie_h;
         let ozone_scale =
             params.density * params.ozone * EARTH_RAYLEIGH_SCALE_HEIGHT_M / rayleigh_h;
         let tint = normalized_tint(params.rayleigh_tint);
@@ -126,7 +126,8 @@ pub fn blackbody_rgb(temperature_k: f32) -> [f32; 3] {
         let yb = 0.821 * lobe(l, 568.8, 46.9, 40.5) + 0.286 * lobe(l, 530.9, 16.3, 31.1);
         let zb = 1.217 * lobe(l, 437.0, 11.8, 36.0) + 0.681 * lobe(l, 459.0, 26.0, 13.8);
         let lambda_m = l * 1e-9;
-        let planck = 1.0 / (lambda_m.powi(5) * ((1.4388e-2 / (lambda_m * temperature)).exp() - 1.0));
+        let planck =
+            1.0 / (lambda_m.powi(5) * ((1.4388e-2 / (lambda_m * temperature)).exp() - 1.0));
         x += xb * planck;
         y += yb * planck;
         z += zb * planck;
@@ -175,7 +176,11 @@ mod tests {
     fn radius_does_not_change_optical_depth() {
         let a = AtmosphereModel::new(&AtmosphereParams::default(), 100_000.0);
         let b = AtmosphereModel::new(&AtmosphereParams::default(), 1_000_000.0);
-        for (ta, tb) in a.vertical_optical_depth().iter().zip(b.vertical_optical_depth()) {
+        for (ta, tb) in a
+            .vertical_optical_depth()
+            .iter()
+            .zip(b.vertical_optical_depth())
+        {
             assert!((ta - tb).abs() / ta < 1e-4);
         }
     }

@@ -133,6 +133,7 @@ pub fn draw(
                     });
                 ui.separator();
                 crate::panels::planet::draw(ui);
+                crate::panels::atmosphere::draw(ui);
                 ui.separator();
 
                 let debug_name = match settings.debug_view {

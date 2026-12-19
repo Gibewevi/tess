@@ -42,7 +42,7 @@ fn star_field(dir: vec3<f32>, pixel_angle: f32) -> vec3<f32> {
     let cells = 220.0;
     let grid = (uv * 0.5 + 0.5) * cells;
     let base = floor(grid);
-    let sigma = max(pixel_angle * 0.75, 1e-5);
+    let sigma = max(pixel_angle * 0.6, 1e-5);
     var radiance = vec3<f32>(0.0);
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
@@ -51,7 +51,7 @@ fn star_field(dir: vec3<f32>, pixel_angle: f32) -> vec3<f32> {
                 continue;
             }
             let h = hash33(vec3<u32>(u32(cell.x), u32(cell.y), face * 7919u + 17u));
-            if h.x > 0.12 {
+            if h.x > 0.05 {
                 continue;
             }
             let star_uv = (cell + 0.15 + 0.7 * h.yz) / cells * 2.0 - 1.0;

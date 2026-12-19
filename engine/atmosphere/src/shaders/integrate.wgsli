@@ -60,11 +60,15 @@ fn integrate_scattering_scaled(
     }
     let t_start = max(top.x, 0.0);
     var t_end = top.y;
+    // Sol devant le rayon (origine sous le sol : longueur nulle, jamais de traversée de la planète).
     let ground = ray_sphere(origin, dir, bottom_radius());
     var hits_ground = false;
-    if ground.x > 0.0 && ground.x < t_end {
-        t_end = ground.x;
-        hits_ground = true;
+    if ground.y > 0.0 {
+        let hit = max(ground.x, 0.0);
+        if hit < t_end {
+            t_end = hit;
+            hits_ground = true;
+        }
     }
     if t_limit < t_end {
         t_end = t_limit;

@@ -94,6 +94,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let grazing = 1.0 - clamp(dot(-dir, up), 0.0, 1.0);
     let view = view_scattering(pixel, dir, t, false, grazing);
-    let color = view.luminance + radiance * 0.0; // DEBUG
+    let color = radiance * view.transmittance + view.luminance * rim_boost(grazing);
     textureStore(color_out, p, vec4<f32>(min(color, vec3<f32>(MAX_RADIANCE)), 1.0));
 }

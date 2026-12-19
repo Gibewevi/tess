@@ -83,8 +83,11 @@ fn view_scattering(pixel: vec2<f32>, dir: vec3<f32>, t: f32, is_sky: bool, grazi
     } else {
         let g = clamp(grazing, 0.0, 1.0);
         let density_scale = select(mix(atmosphere.extra.z, 1.0, g * g * g), 1.0, is_sky);
+        // Rayon de « ciel » qui touche la sphère du niveau de la mer : liseré entre le niveau de la mer et le fond
+        // océanique dessiné (pas encore de surface d'eau, T1.6) → sol lambertien d'albédo moyen, sans liseré noir.
+        let flags = select(WITH_MULTISCATTER, WITH_MULTISCATTER | WITH_GROUND, is_sky);
         let s = integrate_scattering_scaled(
-            cam, dir, sun_direction(), t, atmosphere.options.x, WITH_MULTISCATTER, density_scale,
+            cam, dir, sun_direction(), t, atmosphere.options.x, flags, density_scale,
         );
         out.luminance = s.luminance;
         out.transmittance = s.transmittance;

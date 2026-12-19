@@ -1,6 +1,6 @@
 # tess-viewer
 
-Démonstrateur : render graph (démo `scene.color` → terrain planétaire T1.1 `tess-planet` → post AgX vers la swapchain) + overlay egui. Propriétaire : A8 Outils.
+Démonstrateur : render graph (LUTs d'atmosphère → terrain planétaire T1.1 `tess-planet` → éclairage différé et ciel T1.3 → post AgX vers la swapchain) + overlay egui. Propriétaire : A8 Outils.
 
 ## Utilisation
 
@@ -13,8 +13,9 @@ Démonstrateur : render graph (démo `scene.color` → terrain planétaire T1.1 
 
 - `main.rs` : boucle winit, egui-winit + egui-wgpu ; l'overlay egui est la **passe finale** sur la swapchain (après le
   graphe). Construit un `FrameContext` complet à chaque image (caméra, soleil, exposition, qualité, `prev_view_proj`).
-- `pipeline.rs` : point d'enregistrement des features, dans l'ordre de `docs/rendering.md` : démo (`scene.color`),
-  `PlanetFeature` (G-buffer + `scene.depth`, vues Lod/Altitude et aperçu Lambert dans `scene.color`), puis `tess-post`
+- `pipeline.rs` : point d'enregistrement des features, dans l'ordre de `docs/rendering.md` : `atmosphere.luts`,
+  `PlanetFeature` (G-buffer + `scene.depth`, vues Lod/Altitude), `lighting.deferred` (crée `scene.color`),
+  `atmosphere.sky` (pixels de ciel), puis `tess-post`
   (exposition auto/manuelle + AgX) qui écrit la swapchain (`post.output`).
 - `panels/planet.rs` : réglages `tess-planet` partagés (`SharedPlanetControls`) : graine relief, rayon (10–1 000 km,
   défaut 100 km, ADR-005), exagération du relief (× 0,03 R), LOD max, facteur LOD, figer la sélection LOD, aperçu
@@ -26,8 +27,10 @@ Démonstrateur : render graph (démo `scene.color` → terrain planétaire T1.1 
   panneau gauche, stats (image, egui CPU, CPU du graphe, GPU total et par passe via `TimestampProfiler`).
 - `orbit.rs` : `OrbitCamera` → `CameraState` (−Z local vise l'origine, distance 105–1 000 000 km, défaut 314 km :
   0,05 R d'altitude minimale et vue planète entière pour R = 100 km, ADR-005).
-- `demo.rs` : feature compute de démo du graphe T0.2 (`gradient_feature`). La sélection `DebugView` est exposée dans le panneau ; les
-  différentes vues s'activeront quand les features correspondantes existeront.
+- `panels/atmosphere.rs` : features `tess-atmosphere` + `tess-lighting` (poignées globales conservées entre
+  reconstructions, rayon relu dans les réglages planète) et sous-panneau « Atmosphère & lumière » (paramètres
+  physiques, limbe, voile, terminateur, ombres teintées, eau, vue LUT, recalcul forcé, altitude caméra).
+  La démo de dégradé T0.2 (`demo.rs`) est retirée : `scene.color` vient de l'éclairage.
 - Bouton « Capture PNG » → `tess_capture::readback_rgba8` sur l'image swapchain (usage `COPY_SRC` ajouté si supporté),
   PNG écrit sur un thread : `captures/<AAAAMMJJ-HHMMSS>-seed<seed>.png` (heure UTC).
 
@@ -35,7 +38,6 @@ Démonstrateur : render graph (démo `scene.color` → terrain planétaire T1.1 
 
 - Bornes de distance de l'orbite en constantes pour R = 100 km : à dériver du rayon du `PlanetDescriptor` (A8).
 
-- La démo n'utilise pas la caméra, le soleil ni l'exposition : les valeurs sont prêtes dans `FrameUniforms`.
 - Seed et famille ne sont pas encore dans `FrameContext` (ils iront dans `PlanetDescriptor`).
 - La passe egui est hors graphe : pas de timestamp GPU pour elle (seul son coût CPU est affiché).
 - Les stats GPU ont 2 images de retard (lecture N-2). Capture bloquante (attente GPU) au moment du clic.

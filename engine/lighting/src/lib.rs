@@ -87,7 +87,9 @@ pub struct LightingUniforms {
 
 impl LightingUniforms {
     pub fn new(settings: &LightingSettings) -> Self {
-        let night = settings.night_color.map(|c| c * settings.night_lux.max(0.0));
+        let night = settings
+            .night_color
+            .map(|c| c * settings.night_lux.max(0.0));
         Self {
             ambient: [
                 settings.shadow_tint[0],

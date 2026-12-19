@@ -47,8 +47,8 @@ const SCENES: [Scene; 3] = [
         yaw_deg: 0.0,
         pitch_deg: 17.0,
         distance_km: 285.0,
-        sun_azimuth_deg: 196.0,
-        sun_elevation_deg: -8.0,
+        sun_azimuth_deg: 197.0,
+        sun_elevation_deg: -6.0,
     },
     // Crépuscule : terminateur au milieu du disque, soleil rasant à droite.
     Scene {
@@ -110,7 +110,10 @@ fn parse() -> Result<Options> {
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or_else(|| anyhow!("valeur manquante pour {arg}"));
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| anyhow!("valeur manquante pour {arg}"))
+        };
         match arg.as_str() {
             "--scene" => {
                 let name = value()?.to_lowercase();
@@ -182,6 +185,7 @@ fn build_graph(
     height: u32,
     options: &Options,
     compensation: &mut f32,
+    post_controls: &PostControls,
 ) -> Result<RenderGraph> {
     let planet_controls = std::sync::Arc::new(std::sync::Mutex::new(PlanetControls::default()));
     let radius_controls = planet_controls.clone();
@@ -196,7 +200,12 @@ fn build_graph(
     let mut settings = atmosphere_controls.settings();
     let mut lighting = lighting_controls.settings();
     settings.always_recompute = options.recompute;
-    apply_overrides(&options.overrides, &mut settings, &mut lighting, compensation)?;
+    apply_overrides(
+        &options.overrides,
+        &mut settings,
+        &mut lighting,
+        compensation,
+    )?;
     atmosphere_controls.set_settings(settings);
     lighting_controls.set_settings(lighting);
     let atmosphere = Atmosphere::new(device, width, height, atmosphere_controls, radius);
@@ -217,14 +226,20 @@ fn build_graph(
             lighting_controls,
         )),
         atmosphere.sky_feature(),
-        Box::new(PostProcess::new(device, target, PostControls::default())),
+        Box::new(PostProcess::new(device, target, post_controls.clone())),
     ];
     Ok(RenderGraph::new(features).expect("graphe valide"))
 }
 
-fn readback(gpu: &HeadlessGpu, texture: &wgpu::Texture, width: u32, height: u32) -> Result<Vec<u8>> {
+fn readback(
+    gpu: &HeadlessGpu,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
     let unpadded = width * 4;
-    let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded =
+        unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("scenes-readback"),
         size: u64::from(padded) * u64::from(height),
@@ -301,7 +316,15 @@ fn render(gpu: &HeadlessGpu, scene: &Scene, options: &Options) -> Result<()> {
     });
     let view = target.create_view(&Default::default());
     let mut compensation = 0.0;
-    let mut graph = build_graph(&gpu.device, width, height, options, &mut compensation)?;
+    let post_controls = PostControls::default();
+    let mut graph = build_graph(
+        &gpu.device,
+        width,
+        height,
+        options,
+        &mut compensation,
+        &post_controls,
+    )?;
     let names: Vec<&'static str> = graph.ordered_pass_names().collect();
     let mut profiler = TimestampProfiler::new(&gpu.device, &gpu.queue);
     let mut samples: BTreeMap<&'static str, Vec<f32>> = BTreeMap::new();
@@ -330,7 +353,12 @@ fn render(gpu: &HeadlessGpu, scene: &Scene, options: &Options) -> Result<()> {
         let imports = [ImportedTexture {
             name: TARGET,
             view: &view,
-            desc: TextureDesc::new(width, height, FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT),
+            desc: TextureDesc::new(
+                width,
+                height,
+                FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ),
         }];
         graph.encode(
             &gpu.device,
@@ -356,13 +384,25 @@ fn render(gpu: &HeadlessGpu, scene: &Scene, options: &Options) -> Result<()> {
     let pixels = readback(gpu, &target, width, height)?;
     std::fs::create_dir_all(&options.out)?;
     let path = options.out.join(format!("T-1.3-{}.png", scene.name));
-    image::save_buffer(&path, &pixels, width, height, image::ExtendedColorType::Rgba8)
-        .with_context(|| format!("écriture {}", path.display()))?;
+    image::save_buffer(
+        &path,
+        &pixels,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .with_context(|| format!("écriture {}", path.display()))?;
     let median = |values: &mut Vec<f32>| {
         values.sort_by(f32::total_cmp);
         values.get(values.len() / 2).copied().unwrap_or(0.0)
     };
     println!("{} → {}", scene.name, path.display());
+    if let Some(readout) = post_controls.readout() {
+        println!(
+            "  exposition : EV100 {:.2}, luminance moyenne {:.3e} cd/m², {} pixels mesurés",
+            readout.ev100, readout.average_luminance, readout.pixel_count
+        );
+    }
     for name in &names {
         if let Some(values) = samples.get_mut(name) {
             println!("  {name:<24} {:7.3} ms", median(values));

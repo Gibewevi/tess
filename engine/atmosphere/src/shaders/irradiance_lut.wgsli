@@ -9,7 +9,9 @@
 @group(1) @binding(3) var multiscatter_lut: texture_2d<f32>;
 @group(1) @binding(8) var irradiance_out: texture_storage_2d<rgba16float, write>;
 
-const SQRT_DIRECTIONS: u32 = 16u;
+// Sphère de Fibonacci : élévations toutes distinctes (pas de rangées → pas de stries selon l'altitude).
+const SQRT_DIRECTIONS: u32 = 32u;
+const DIRECTIONS_PER_THREAD: u32 = 16u;
 const IRRADIANCE_STEPS: f32 = 20.0;
 
 var<workgroup> shared_coefficients: array<array<vec3<f32>, 6>, 64>;
@@ -19,7 +21,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
     let uv = (vec2<f32>(group.xy) + 0.5) / IRRADIANCE_LUT_SIZE;
     let params = sun_altitude_params(uv, IRRADIANCE_LUT_SIZE);
     // Légèrement au-dessus du sol : les rayons horizontaux ne sont pas tous coupés par la sphère.
-    let r = max(params.x, bottom_radius() + 1.0);
+    let r = clamp(params.x, bottom_radius() + 1.0, top_radius() - 1.0);
     let mu_s = params.y;
     let origin = vec3<f32>(0.0, 0.0, r);
     let sun = vec3<f32>(sqrt(max(0.0, 1.0 - mu_s * mu_s)), 0.0, mu_s);
@@ -28,10 +30,10 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
     for (var c = 0u; c < 6u; c++) {
         coefficients[c] = vec3<f32>(0.0);
     }
-    for (var k = 0u; k < 4u; k++) {
-        let index = local * 4u + k;
-        let a = (f32(index % SQRT_DIRECTIONS) + 0.5) / f32(SQRT_DIRECTIONS);
-        let b = (f32(index / SQRT_DIRECTIONS) + 0.5) / f32(SQRT_DIRECTIONS);
+    for (var k = 0u; k < DIRECTIONS_PER_THREAD; k++) {
+        let index = local * DIRECTIONS_PER_THREAD + k;
+        let a = fract(f32(index) * 0.618033988749895);
+        let b = (f32(index) + 0.5) / f32(SQRT_DIRECTIONS * SQRT_DIRECTIONS);
         let theta = 2.0 * PI * a;
         let cos_phi = 1.0 - 2.0 * b;
         let sin_phi = sqrt(max(0.0, 1.0 - cos_phi * cos_phi));

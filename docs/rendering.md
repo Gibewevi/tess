@@ -28,10 +28,19 @@ Une feature **crée** une ressource partagée avec `create_shared(nom, desc)` et
 
 ## Ordre des passes en P1 (sous-ensemble du §5)
 1. `planet.lod_select` (compute, A2) — sélection CDLOD + culling frustum/horizon → arguments de dessin indirect. 0,5 ms.
-2. `atmosphere.luts` (compute, A3) — seulement si soleil/paramètres changent. 0,2 ms amorti.
+2. `atmosphere.luts` (compute, A3) — transmittance, diffusion multiple, irradiance (SH) : seulement si les paramètres
+   changent. `atmosphere.camera_luts` (compute, A3) — sky-view et froxels de perspective aérienne : seulement si la
+   caméra est dans l'atmosphère. 0,65 ms par recalcul, ~0 sinon (mesuré T1.3).
 3. `planet.gbuffer` (raster, A2) — tuiles en dessin indirect → G-buffer. 2,5 ms.
-4. `lighting.deferred` (compute ou plein écran, A3) — soleil (Lambert v0 puis BRDF), ambiance → `scene.color`. 1,2 ms.
-5. `atmosphere.sky` (plein écran, A3) — ciel, limbe, perspective aérienne composés sur `scene.color`. 1,5 ms.
+4. `lighting.deferred` (compute, A3) — soleil (Lambert v0 puis BRDF), ambiance → `scene.color` **et** perspective
+   aérienne (RGB) des pixels de surface (`depth > 0`). 1,2 ms.
+5. `atmosphere.sky` (compute, A3) — ciel, limbe, soleil, étoiles : écrit seulement les pixels de ciel (`depth == 0`)
+   de `scene.color`, sans le relire. 1,5 ms.
+
+Écart T1.3 : la perspective aérienne est appliquée dans `lighting.deferred` (fonctions WGSL partagées de
+`tess-atmosphere`) plutôt que dans `atmosphere.sky`, ce qui évite qu'une passe lise et écrive `scene.color`
+(interdit par le graphe) et une copie plein écran. Les nuages (P2) devront s'insérer entre 4 et 5 ou relire
+`scene.color` via une ressource dédiée.
 6. `post.exposure` + `post.tonemap` (A6) — histogramme, exposition auto, AgX → `post.output`. 0,8 ms.
 7. egui (A8), capture.
 

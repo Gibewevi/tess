@@ -162,7 +162,7 @@ impl Default for AtmosphereSettings {
         Self {
             params: AtmosphereParams::default(),
             rim_strength: 1.2,
-            disk_haze: 1.0,
+            disk_haze: 0.5,
             terminator_softness_deg: 3.0,
             sun_angular_radius_deg: 0.27,
             ground_albedo: [0.25, 0.3, 0.3],
@@ -200,7 +200,9 @@ pub struct AtmosphereControls {
 
 impl AtmosphereControls {
     fn lock(&self) -> MutexGuard<'_, ControlState> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn settings(&self) -> AtmosphereSettings {
@@ -237,7 +239,11 @@ pub struct AtmosphereUniforms {
 }
 
 impl AtmosphereUniforms {
-    pub fn new(model: &AtmosphereModel, settings: &AtmosphereSettings, frame: &FrameContext) -> Self {
+    pub fn new(
+        model: &AtmosphereModel,
+        settings: &AtmosphereSettings,
+        frame: &FrameContext,
+    ) -> Self {
         let sun = frame.sun.direction.normalize_or(glam::DVec3::Y).as_vec3();
         let color = blackbody_rgb(frame.sun.temperature_k);
         let lux = frame.sun.illuminance_lux.max(0.0);
@@ -245,7 +251,10 @@ impl AtmosphereUniforms {
         let camera_r = camera.length();
         let top = f64::from(model.top_radius_m);
         let bottom = model.bottom_radius_m;
-        let froxel_depth = 2.0 * (model.top_radius_m.powi(2) - bottom * bottom).max(1.0).sqrt();
+        let froxel_depth = 2.0
+            * (model.top_radius_m.powi(2) - bottom * bottom)
+                .max(1.0)
+                .sqrt();
         let inside = camera_r < top;
         let extend = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
         Self {
@@ -265,7 +274,11 @@ impl AtmosphereUniforms {
             style: [
                 settings.rim_strength.max(0.0),
                 settings.sun_angular_radius_deg.to_radians().max(1e-4),
-                settings.terminator_softness_deg.to_radians().sin().max(1e-4),
+                settings
+                    .terminator_softness_deg
+                    .to_radians()
+                    .sin()
+                    .max(1e-4),
                 froxel_depth,
             ],
             options: [
@@ -333,7 +346,9 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
-            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<AtmosphereUniforms>() as u64),
+            min_binding_size: wgpu::BufferSize::new(
+                std::mem::size_of::<AtmosphereUniforms>() as u64
+            ),
         },
         count: None,
     }
@@ -348,7 +363,10 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn sampled_entry(binding: u32, dimension: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
+fn sampled_entry(
+    binding: u32,
+    dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -361,7 +379,10 @@ fn sampled_entry(binding: u32, dimension: wgpu::TextureViewDimension) -> wgpu::B
     }
 }
 
-fn storage_entry(binding: u32, dimension: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
+fn storage_entry(
+    binding: u32,
+    dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -495,7 +516,11 @@ impl Atmosphere {
         let (irr_tex, irr_view) = texture(
             device,
             "atmosphere-irradiance-lut",
-            (IRRADIANCE_SIZE * IRRADIANCE_COEFFICIENTS, IRRADIANCE_SIZE, 1),
+            (
+                IRRADIANCE_SIZE * IRRADIANCE_COEFFICIENTS,
+                IRRADIANCE_SIZE,
+                1,
+            ),
             Dim::D2,
         );
         let (aps_tex, aps_view) = texture(
