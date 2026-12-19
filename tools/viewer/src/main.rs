@@ -1,5 +1,4 @@
 //! Viewer TESS : démo du render graph + overlay egui (réglages, stats, capture PNG).
-mod demo;
 mod orbit;
 mod panels;
 mod pipeline;

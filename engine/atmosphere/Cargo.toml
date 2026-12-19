@@ -1,0 +1,20 @@
+[package]
+name = "tess-atmosphere"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+glam = { workspace = true }
+tess-render = { workspace = true }
+tess-world = { workspace = true }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+naga = { workspace = true }
+pollster = { workspace = true }
