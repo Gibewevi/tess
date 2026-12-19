@@ -75,21 +75,23 @@ pub struct ClimateParams {}
 #[serde(default)]
 pub struct AtmosphereParams {
     pub density: f32,
-    pub scale_height_km: f32,
+    /// Hauteur d'échelle Rayleigh, en fraction du rayon planétaire.
+    pub scale_height_r: f32,
     pub rayleigh_tint: [f32; 3],
     pub haze: f32,
     pub ozone: f32,
-    pub thickness_km: f32,
+    /// Épaisseur de l'atmosphère, en fraction du rayon planétaire.
+    pub thickness_r: f32,
 }
 impl Default for AtmosphereParams {
     fn default() -> Self {
         Self {
             density: 1.0,
-            scale_height_km: 8.0,
+            scale_height_r: 0.015,
             rayleigh_tint: [1.0, 1.0, 1.0],
             haze: 0.2,
             ozone: 1.0,
-            thickness_km: 100.0,
+            thickness_r: 0.12,
         }
     }
 }
@@ -97,7 +99,8 @@ impl AtmosphereParams {
     /// Ramène les paramètres numériques aux plages de sécurité du cahier §6.10.
     pub fn clamp_to_ranges(&mut self) {
         self.density = self.density.clamp(0.0, 10.0);
-        self.scale_height_km = self.scale_height_km.clamp(2.0, 30.0);
+        self.scale_height_r = self.scale_height_r.clamp(0.005, 0.05);
+        self.thickness_r = self.thickness_r.clamp(0.05, 0.25);
         self.haze = self.haze.clamp(0.0, 1.0);
         self.ozone = self.ozone.clamp(0.0, 2.0);
     }
@@ -129,13 +132,13 @@ pub struct Palette {
 impl Default for Palette {
     fn default() -> Self {
         Self {
-            deep_water: [0.015, 0.045, 0.16],
-            shallow_water: [0.08, 0.35, 0.48],
-            beach: [0.76, 0.62, 0.38],
-            lowland: [0.20, 0.42, 0.18],
-            highland: [0.43, 0.39, 0.25],
-            rock: [0.38, 0.34, 0.31],
-            snow: [0.88, 0.92, 1.0],
+            deep_water: [0.060, 0.361, 0.701],
+            shallow_water: [0.212, 0.799, 0.745],
+            beach: [0.896, 0.716, 0.423],
+            lowland: [0.381, 0.716, 0.084],
+            highland: [0.212, 0.539, 0.068],
+            rock: [0.716, 0.468, 0.604],
+            snow: [0.965, 0.922, 0.939],
         }
     }
 }
@@ -154,7 +157,7 @@ impl Default for ArtParams {
     fn default() -> Self {
         Self {
             palette: Palette::default(),
-            relief_exaggeration: 4.0,
+            relief_exaggeration: 1.0,
             roundness: 0.6,
             coast_rim: 0.5,
             coast_smoothing_km: 30.0,
@@ -203,6 +206,34 @@ pub struct PlanetDescriptor {
     #[serde(default)]
     pub art: ArtParams,
     pub star: StarLight,
+}
+impl Default for PlanetDescriptor {
+    fn default() -> Self {
+        Self {
+            version: descriptor_version(),
+            id: PlanetId(0),
+            seed: 0,
+            family: PlanetFamily::Temperee,
+            radius_km: 100.0,
+            axial_tilt_deg: 23.4,
+            day_length_s: 86_400.0,
+            sea_level: 0.0,
+            water_fraction: 0.7,
+            mountain_amount: 0.2,
+            climate: ClimateParams::default(),
+            atmosphere: AtmosphereParams::default(),
+            clouds: CloudParams::default(),
+            weather: WeatherParams::default(),
+            ocean: OceanParams::default(),
+            civilization: None,
+            art: ArtParams::default(),
+            star: StarLight {
+                direction: DVec3::Y,
+                illuminance_lux: 1.0,
+                temperature_k: 5778.0,
+            },
+        }
+    }
 }
 fn descriptor_version() -> u32 {
     1
@@ -303,21 +334,35 @@ mod tests {
 
     #[test]
     fn v1_defaults_and_version() {
+        let descriptor = PlanetDescriptor::default();
+        assert_eq!(descriptor.radius_km, 100.0);
         let art = ArtParams::default();
-        assert_eq!(art.relief_exaggeration, 4.0);
+        assert_eq!(art.relief_exaggeration, 1.0);
         assert_eq!(art.roundness, 0.6);
         assert_eq!(art.coast_rim, 0.5);
         assert_eq!(art.coast_smoothing_km, 30.0);
         assert_eq!(art.rim_strength, 1.0);
         assert_eq!(
+            art.palette,
+            Palette {
+                deep_water: [0.060, 0.361, 0.701],
+                shallow_water: [0.212, 0.799, 0.745],
+                beach: [0.896, 0.716, 0.423],
+                lowland: [0.381, 0.716, 0.084],
+                highland: [0.212, 0.539, 0.068],
+                rock: [0.716, 0.468, 0.604],
+                snow: [0.965, 0.922, 0.939],
+            }
+        );
+        assert_eq!(
             AtmosphereParams::default(),
             AtmosphereParams {
                 density: 1.0,
-                scale_height_km: 8.0,
+                scale_height_r: 0.015,
                 rayleigh_tint: [1.0; 3],
                 haze: 0.2,
                 ozone: 1.0,
-                thickness_km: 100.0
+                thickness_r: 0.12
             }
         );
         assert_eq!(descriptor_version(), 1);
@@ -346,15 +391,26 @@ mod tests {
     fn atmosphere_values_are_clamped() {
         let mut params = AtmosphereParams {
             density: -1.0,
-            scale_height_km: 99.0,
+            scale_height_r: 99.0,
+            thickness_r: -1.0,
             haze: -2.0,
             ozone: 5.0,
             ..Default::default()
         };
         params.clamp_to_ranges();
         assert_eq!(params.density, 0.0);
-        assert_eq!(params.scale_height_km, 30.0);
+        assert_eq!(params.scale_height_r, 0.05);
+        assert_eq!(params.thickness_r, 0.05);
         assert_eq!(params.haze, 0.0);
         assert_eq!(params.ozone, 2.0);
+
+        let mut high = AtmosphereParams {
+            scale_height_r: 0.0,
+            thickness_r: 1.0,
+            ..Default::default()
+        };
+        high.clamp_to_ranges();
+        assert_eq!(high.scale_height_r, 0.005);
+        assert_eq!(high.thickness_r, 0.25);
     }
 }
