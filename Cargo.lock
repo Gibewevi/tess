@@ -2532,6 +2532,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tess-post"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "image",
+ "pollster",
+ "tess-render",
+ "tess-world",
+ "wgpu",
+]
+
+[[package]]
 name = "tess-render"
 version = "0.0.0"
 dependencies = [
@@ -2565,6 +2578,7 @@ dependencies = [
  "tess-capture",
  "tess-core",
  "tess-gpu",
+ "tess-post",
  "tess-render",
  "tess-world",
  "tracing",

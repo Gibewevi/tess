@@ -1,9 +1,6 @@
-//! Démo du render graph T0.2 : compute (dégradé) puis raster plein écran vers la swapchain.
+//! Démo du render graph T0.2 : compute (dégradé) écrivant `scene.color`.
 use std::{cell::Cell, rc::Rc};
-use tess_render::{
-    DebugPresent, GraphBuilder, PassContext, PassKind, RenderFeature, RenderGraph, ResourceId,
-    TextureDesc,
-};
+use tess_render::{GraphBuilder, PassContext, PassKind, RenderFeature, ResourceId, TextureDesc};
 
 struct SharedResources {
     gradient: Cell<Option<ResourceId>>,
@@ -150,16 +147,10 @@ impl RenderFeature for GradientCompute {
     }
 }
 
-pub fn build_demo_graph(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-    surface_format: wgpu::TextureFormat,
-) -> RenderGraph {
+/// Feature de démo produisant `scene.color` (dégradé animé), consommée par la feature post.
+pub fn gradient_feature(device: &wgpu::Device, width: u32, height: u32) -> Box<dyn RenderFeature> {
     let resources = Rc::new(SharedResources {
         gradient: Cell::new(None),
     });
-    let compute = GradientCompute::new(device, resources.clone(), width, height);
-    let present = DebugPresent::new(device, width, height, surface_format);
-    RenderGraph::new(vec![Box::new(compute), Box::new(present)]).expect("graphe de démo valide")
+    Box::new(GradientCompute::new(device, resources, width, height))
 }

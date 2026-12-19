@@ -222,6 +222,7 @@ pub fn draw(
                         egui::Slider::new(&mut settings.manual_ev100, -2.0..=20.0).text("EV100"),
                     );
                 }
+                crate::panels::post::draw(ui);
                 ui.separator();
 
                 let quality_name = QUALITIES
