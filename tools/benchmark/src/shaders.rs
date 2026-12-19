@@ -53,10 +53,19 @@ pub fn validate_tree(root: &Path) -> std::io::Result<Vec<ShaderCheck>> {
         .map(|path| {
             let source = std::fs::read_to_string(&path)?;
             let display = path.display().to_string();
-            Ok(ShaderCheck {
-                error: validate_source(&source, &display).err(),
-                path,
-            })
+            let mut error = validate_source(&source, &display).err();
+            // Convention : un `common.wgsl` voisin est préfixé à la source au chargement ;
+            // un fichier qui échoue seul est revalidé avec ce préfixe.
+            if error.is_some() {
+                let common = path.with_file_name("common.wgsl");
+                if common != path && common.is_file() {
+                    let prefixed = format!("{}\n{}", std::fs::read_to_string(&common)?, source);
+                    if validate_source(&prefixed, &display).is_ok() {
+                        error = None;
+                    }
+                }
+            }
+            Ok(ShaderCheck { error, path })
         })
         .collect()
 }
