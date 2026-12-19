@@ -9,3 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
+bytemuck = { workspace = true }
+glam = { workspace = true }
+image = { workspace = true }
+pollster = { workspace = true }
+wgpu = { workspace = true }
