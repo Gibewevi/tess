@@ -33,6 +33,10 @@ Référence : `docs/TESS_Cahier_des_charges_v3.pdf` (texte : `docs/cahier_v3.txt
 - **Rapport de fin de ticket** dans `docs/tickets/reports/T-x.y.md` : fait, preuves, limites, suites, tokens consommés
   (estimation). Court et factuel.
 
+## Réseau
+- Le bac à sable Codex **n'a pas accès au réseau**. D3 télécharge les dépendances dans le cache Cargo local à l'avance.
+  Lance toutes les commandes cargo avec `--offline`. Une dépendance absente du cache : demande-la à D3 dans le rapport.
+
 ## Git
 - D3 crée pour toi un worktree déjà placé sur ta branche `agent/<code>/<ticket>`. Le bac à sable Codex ne peut pas écrire
   dans `.git` : **ne lance aucune commande git qui écrit** (checkout, commit, branch…). Laisse tes changements dans le
