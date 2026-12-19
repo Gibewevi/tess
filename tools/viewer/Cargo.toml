@@ -15,7 +15,6 @@ egui-wgpu = { workspace = true }
 egui-winit = { workspace = true }
 glam = { workspace = true }
 pollster = { workspace = true }
-# Chemin local : tess-capture absent de [workspace.dependencies] (racine hors périmètre, voir rapport T-0.5).
 tess-capture = { workspace = true }
 tess-core = { workspace = true }
 tess-gpu = { workspace = true }
