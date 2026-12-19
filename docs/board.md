@@ -15,6 +15,12 @@ Max 6 agents qui codent en parallèle.
 | T0.5 | Viewer minimal | A8 | Codex / 2 | T0.1, T0.2, T0.3 | 📋 Backlog |
 | T0.4 | CI + capture déterministe | A9 | Codex / 2 | T0.2 | 📋 Backlog |
 
+## Prochain jalon (P1) et points ouverts
+| Élément | Type | Responsable | Échéance |
+|---|---|---|---|
+| T1.1 Cube-sphère + CDLOD | Ticket (critère de culling d'horizon inclus) | A2 / AR3 | P1 |
+| RFC-001 Ombres des bâtiments 5–20 km | RFC (voir `docs/research/R1-001-ombres-batiments.md`) | AR2 + R2 | **avant P3** |
+
 ## Ordre de fusion prévu
 T0.3 et T0.1 (parallèle) → T0.2 → T0.5 et T0.4 (parallèle) → **démo P0** au propriétaire :
 triangle + capture déterministe + rapport de perf.
@@ -23,3 +29,4 @@ triangle + capture déterministe + rapport de perf.
 - 2026-12-18 : studio créé, ADR-001/002/003 acceptés, squelette workspace, lancement A1 (T0.1) et A7 (T0.3) sur Codex.
 - 2026-12-18 : bac à sable Codex sans réseau ni écriture .git → D3 prépare worktrees, cache Cargo, commits. T0.3 fusionné (5 tests). T0.1 en revue (clippy rouge).
 - 2026-12-19 : T0.1 fusionné ; viewer vérifié par D3 sur RTX 3090 (Vulkan + DX12, timestamps dispo). Reliquats reportés dans T0.2 : hook de panique à déplacer dans engine/core, surface Lost → recréation, helpers buffers/textures. Dépôt GitHub privé Gibewevi/tess créé.
+- 2026-12-19 : avis externe intégré : note de veille R1-001 (ombres des bâtiments, RFC-001 avant P3) et critère de culling d'horizon dans T1.1.
