@@ -1722,6 +1722,13 @@ dependencies = [
 [[package]]
 name = "tess-render"
 version = "0.0.0"
+dependencies = [
+ "glam",
+ "tess-gpu",
+ "tess-world",
+ "thiserror 2.0.21",
+ "wgpu",
+]
 
 [[package]]
 name = "tess-space"
@@ -1736,9 +1743,13 @@ dependencies = [
 name = "tess-viewer"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
+ "glam",
  "pollster",
  "tess-core",
  "tess-gpu",
+ "tess-render",
+ "tess-world",
  "tracing",
  "wgpu",
  "winit",

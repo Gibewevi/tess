@@ -3,6 +3,20 @@
 use serde::{de::DeserializeOwned, Serialize};
 use std::{fs, path::Path};
 
+/// Installe un hook qui enregistre un rapport de panique horodaté dans `crash/`.
+pub fn install_crash_handler() {
+    std::panic::set_hook(Box::new(|info| {
+        let timestamp_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let _ = fs::create_dir_all("crash");
+        let path = format!("crash/panic-{timestamp_ns}.txt");
+        let report = format!("timestamp_unix_ns: {timestamp_ns}\n{info}\n");
+        let _ = fs::write(path, report);
+    }));
+}
+
 /// Temps monotone depuis la création de l'horloge.
 #[derive(Debug)]
 pub struct Clock {
