@@ -25,6 +25,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "1"
+wgpu = "30"
+winit = "0.30"
+egui = "0.38"
+egui-wgpu = { version = "0.38", features = ["winit"] }
+egui-winit = "0.38"
+naga = { version = "30", features = ["wgsl-in"] }
+tracy-client = "0.19"
 
 tess-core = { path = "engine/core" }
 tess-gpu = { path = "engine/gpu" }
