@@ -32,7 +32,7 @@ Sortie attendue : S01 qui retrouve le ton de l'illustration. Répartition des mo
 | T1.4 | HDR + tone mapping AgX | A6 | Claude / 3 | T1.0a | ✅ Fusionné |
 | T1.2 | Relief v0 + couleurs | A2 | Claude / 3 | T1.1 | ✅ Fusionné |
 | T1.3 | Atmosphère v0 + éclairage différé v0 | A3 | Claude / 4 | T1.0a/b, T1.1 | ✅ Fusionné |
-| T1.7 | Galerie S01 + revues Q3/D2 | A9 + D3 | Claude / 2 | T1.2–T1.4 | 📋 Backlog |
+| T1.7 | Galerie S01 + revues Q3/D2 | A9 + D3 | Claude / 2 | T1.2–T1.4 | 🔄 En cours (finitions T1.7a/b/c lancées) |
 | RFC-001 | Ombres des bâtiments 5–20 km | AR2 + R2 | — | — | avant P3 |
 
 Vagues : (1) T1.0c, puis Codex T1.0b → T1.0a seul ; (2) T1.5, T1.6, T1.1, T1.4 en parallèle ; (3) T1.2, T1.3 ; (4) T1.7.
