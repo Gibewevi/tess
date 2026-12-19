@@ -9,6 +9,7 @@ pub mod cube;
 mod feature;
 pub mod lod;
 pub mod noise;
+pub mod terrain;
 
 pub use feature::PlanetFeature;
 

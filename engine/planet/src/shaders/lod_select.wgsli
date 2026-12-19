@@ -43,18 +43,45 @@ struct DispatchArgs {
 @group(1) @binding(2) var<storage, read_write> tiles: array<vec4<u32>>;
 @group(1) @binding(3) var<storage, read_write> draw: DrawLists;
 @group(1) @binding(4) var<storage, read_write> dispatch_args: DispatchArgs;
-// Bornes [h_min, h_max] par tuile, niveaux 0..TABLE_LEVEL concaténés (voir bounds.rs).
+// Bornes [h_min, h_max] d'altitude affichée par tuile, niveaux 0..TABLE_LEVEL concaténés (voir bounds.rs),
+// calculées par réduction exacte de la cubemap (reduce.wgsli).
 @group(1) @binding(5) var<storage, read> height_bounds: array<vec2<f32>>;
+@group(1) @binding(6) var height_tex: texture_2d_array<f32>;
 
-const TABLE_LEVEL: u32 = 5u; // miroir de bounds.rs
+const TABLE_LEVEL: u32 = 7u; // miroir de bounds.rs
+const BOUNDS_SLACK: f32 = 0.5;
 
-fn table_bound(node: vec4<u32>, level: u32) -> vec2<f32> {
-    let table_level = min(level, TABLE_LEVEL);
-    let shift = level - table_level;
-    let n = 1u << table_level;
-    let offset = 6u * ((1u << (2u * table_level)) - 1u) / 3u;
+// Bornes exactes d'une tuile : table jusqu'au niveau TABLE_LEVEL, puis min/max des texels qu'elle recouvre
+// (≤ 9 × 9 texels au niveau 8, 2 × 2 au-delà du niveau 11).
+fn tile_height_bound(node: vec4<u32>, level: u32) -> vec2<f32> {
     let face = node.x & 0xffu;
-    return height_bounds[offset + face * n * n + (node.z >> shift) * n + (node.y >> shift)];
+    if level <= TABLE_LEVEL {
+        let n = 1u << level;
+        let offset = 6u * ((1u << (2u * level)) - 1u) / 3u;
+        return height_bounds[offset + face * n * n + node.z * n + node.y];
+    }
+    var x0: u32;
+    var y0: u32;
+    var cells: u32;
+    if level <= 11u {
+        cells = HEIGHT_CELLS >> level;
+        x0 = node.y * cells;
+        y0 = node.z * cells;
+    } else {
+        cells = 1u;
+        x0 = node.y >> (level - 11u);
+        y0 = node.z >> (level - 11u);
+    }
+    var lo = 3.0e38;
+    var hi = -3.0e38;
+    for (var j = y0; j <= y0 + cells; j++) {
+        for (var i = x0; i <= x0 + cells; i++) {
+            let h = displayed_height(textureLoad(height_tex, vec2<u32>(i, j), face, 0).r);
+            lo = min(lo, h);
+            hi = max(hi, h);
+        }
+    }
+    return vec2<f32>(lo - BOUNDS_SLACK, hi + BOUNDS_SLACK);
 }
 
 const CAP_ANGLE_MARGIN: f32 = 1e-5; // miroir de lod.rs
@@ -206,11 +233,9 @@ fn select_nodes(@builtin(global_invocation_id) id: vec3<u32>) {
     let c2 = tile_dir(node, 0u, TILE_QUADS);
     let c3 = tile_dir(node, TILE_QUADS, TILE_QUADS);
     let chord = max(max(length(c0 - dir_c), length(c1 - dir_c)), max(length(c2 - dir_c), length(c3 - dir_c)));
-    let h_center = height(dir_c);
-    let delta = variation_bound(chord);
-    let table = table_bound(node, level);
-    let h_min = max(max(h_center - delta, -planet.amplitude_m), table.x);
-    let h_max = min(min(h_center + delta, planet.amplitude_m), table.y);
+    let bound = tile_height_bound(node, level);
+    let h_min = bound.x;
+    let h_max = bound.y;
     let h_mid = 0.5 * (h_min + h_max);
     let center_local = dir_c * h_mid;
     var radius = h_mid - h_min;

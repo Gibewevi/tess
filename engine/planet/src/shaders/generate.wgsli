@@ -1,0 +1,126 @@
+// planet.generate : cubemap d'altitude (R32F, 6 × 2049²), champs de surface (Rgba16F, 6 × 1025²) et évaluation
+// ponctuelle (tests CPU = GPU). Composé après common.wgsl. Miroir de terrain.rs (même opérations, même ordre).
+
+// Grille de structure générée sur CPU : [face][j][i] × 2 vec4 (canaux 0–3, 4–7), bordure de APRON texels.
+@group(1) @binding(1) var<storage, read> structure: array<vec4<f32>>;
+@group(1) @binding(2) var height_out: texture_storage_2d_array<r32float, write>;
+@group(1) @binding(3) var fields_out: texture_storage_2d_array<rgba16float, write>;
+@group(1) @binding(4) var<storage, read> eval_dirs: array<vec4<f32>>;
+@group(1) @binding(5) var<storage, read_write> eval_out: array<f32>;
+
+// Miroir de terrain.rs (test wgsl_constants_mirror_rust).
+const STRUCTURE_CELLS: u32 = 384u;
+const APRON: u32 = 2u;
+const STRUCTURE_SIDE: u32 = 389u;
+const BEACH_WIDTH: f32 = 0.01;
+const BEACH_HEIGHT: f32 = 0.002;
+const STEP_WIDTH: f32 = 0.007;
+const STEP_HEIGHT: f32 = 0.0045;
+const RELIEF_FADE: f32 = 0.035;
+const SHELF_RAMP: f32 = 0.006;
+const SHELF_DEPTH: f32 = 0.0035;
+const SHELF_WIDTH: f32 = 0.022;
+const DROP_WIDTH: f32 = 0.025;
+const HILL_HEIGHT: f32 = 0.006;
+const HILL_FREQUENCY: f32 = 8.0;
+
+fn bspline_weights(f: f32) -> vec4<f32> {
+    let g = 1.0 - f;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    return vec4<f32>(
+        g * g * g / 6.0,
+        (3.0 * f3 - 6.0 * f2 + 4.0) / 6.0,
+        (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) / 6.0,
+        f3 / 6.0,
+    );
+}
+
+// B-spline cubique de la grille de structure ; `half_index` = 0 (canaux 0–3) ou 1 (canaux 4–7).
+fn structure_sample(face: u32, uv: vec2<f32>, half_index: u32) -> vec4<f32> {
+    let half_cells = f32(STRUCTURE_CELLS) * 0.5;
+    let x = (uv.x + 1.0) * half_cells + f32(APRON);
+    let y = (uv.y + 1.0) * half_cells + f32(APRON);
+    let xi = floor(x);
+    let yi = floor(y);
+    let wx = bspline_weights(x - xi);
+    let wy = bspline_weights(y - yi);
+    let last = i32(STRUCTURE_SIDE) - 1;
+    var acc = vec4<f32>(0.0);
+    for (var dj = 0; dj < 4; dj++) {
+        let j = u32(clamp(i32(yi) - 1 + dj, 0, last));
+        var row = vec4<f32>(0.0);
+        for (var di = 0; di < 4; di++) {
+            let i = u32(clamp(i32(xi) - 1 + di, 0, last));
+            let texel = (face * STRUCTURE_SIDE + j) * STRUCTURE_SIDE + i;
+            row += wx[di] * structure[texel * 2u + half_index];
+        }
+        acc += wy[dj] * row;
+    }
+    return acc;
+}
+
+fn smooth01(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0);
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+fn hill_noise(dir: vec3<f32>) -> f32 {
+    let seed = planet.hill_seed;
+    let n = gradient_noise(dir * HILL_FREQUENCY, seed)
+        + 0.35 * gradient_noise(dir * (HILL_FREQUENCY * 2.0), seed ^ 0x5BD1E995u);
+    return HILL_HEIGHT * smooth01(0.35 + 1.3 * n);
+}
+
+fn shape_height(coast: f32, relief: f32, depth: f32, hills: f32) -> f32 {
+    if coast >= 0.0 {
+        let beach = BEACH_HEIGHT * smooth01(coast / BEACH_WIDTH);
+        let step = STEP_HEIGHT * smooth01((coast - BEACH_WIDTH) / STEP_WIDTH);
+        let fade = smooth01((coast - BEACH_WIDTH) / RELIEF_FADE);
+        return beach + step + fade * (relief + hills);
+    }
+    let c = -coast;
+    let shelf = SHELF_DEPTH * smooth01(c / SHELF_RAMP);
+    let drop = smooth01((c - SHELF_WIDTH) / DROP_WIDTH);
+    return -(shelf + drop * max(depth - SHELF_DEPTH, 0.0));
+}
+
+// Altitude en fraction de R (fond marin compris). Miroir de Terrain::height_frac.
+fn terrain_height(dir: vec3<f32>) -> f32 {
+    let p = dir_to_face_uv(dir);
+    let s = structure_sample(p.face, p.uv, 0u);
+    return shape_height(s.x, s.y, s.z, hill_noise(dir));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn gen_height(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x > HEIGHT_CELLS || id.y > HEIGHT_CELLS {
+        return;
+    }
+    // 2048 cellules = grille des sommets du niveau 5 : coordonnées dyadiques exactes, arêtes partagées.
+    let dir = face_uv_to_dir(id.z, grid_coord(id.x, 5u), grid_coord(id.y, 5u));
+    let h = terrain_height(dir) * planet.height_scale_m;
+    textureStore(height_out, vec2<u32>(id.xy), id.z, vec4<f32>(h, 0.0, 0.0, 0.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn gen_fields(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x > FIELDS_CELLS || id.y > FIELDS_CELLS {
+        return;
+    }
+    let dir = face_uv_to_dir(id.z, grid_coord(id.x, 4u), grid_coord(id.y, 4u));
+    let p = dir_to_face_uv(dir);
+    let a = structure_sample(p.face, p.uv, 0u);
+    let b = structure_sample(p.face, p.uv, 1u);
+    // x = distance signée à la côte, y = distance à la frontière de plaque (fractions de R),
+    // z = masque de montagne, w = humidité.
+    textureStore(fields_out, vec2<u32>(id.xy), id.z, vec4<f32>(a.x, b.y, a.w, b.x));
+}
+
+@compute @workgroup_size(64)
+fn eval_points(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= planet.eval_count {
+        return;
+    }
+    eval_out[id.x] = terrain_height(eval_dirs[id.x].xyz);
+}
