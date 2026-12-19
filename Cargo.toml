@@ -39,6 +39,7 @@ tess-gpu = { path = "engine/gpu" }
 tess-render = { path = "engine/render" }
 tess-world = { path = "engine/world" }
 tess-space = { path = "engine/space" }
+tess-capture = { path = "tools/capture" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
