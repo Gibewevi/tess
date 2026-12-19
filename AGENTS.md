@@ -37,6 +37,10 @@ Référence : `docs/TESS_Cahier_des_charges_v3.pdf` (texte : `docs/cahier_v3.txt
 - Le bac à sable Codex **n'a pas accès au réseau**. D3 télécharge les dépendances dans le cache Cargo local à l'avance.
   Lance toutes les commandes cargo avec `--offline`. Une dépendance absente du cache : demande-la à D3 dans le rapport.
 
+## Encodage
+- Tous les fichiers en **UTF-8**. Sous PowerShell, `Set-Content`/`Out-File` sans `-Encoding utf8` corrompt les accents :
+  préfère l'outil d'édition de fichiers.
+
 ## Git
 - D3 crée pour toi un worktree déjà placé sur ta branche `agent/<code>/<ticket>`. Le bac à sable Codex ne peut pas écrire
   dans `.git` : **ne lance aucune commande git qui écrit** (checkout, commit, branch…). Laisse tes changements dans le
