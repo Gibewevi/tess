@@ -1,6 +1,8 @@
 //! Viewer TESS : démo du render graph + overlay egui (réglages, stats, capture PNG).
 mod demo;
 mod orbit;
+mod panels;
+mod pipeline;
 mod ui;
 
 use glam::{Mat4, UVec2, Vec2};
@@ -83,12 +85,8 @@ impl ApplicationHandler for Viewer {
                     tracing::warn!("la swapchain ne permet pas COPY_SRC : capture indisponible");
                 }
                 target.resize(&gpu.device, size.width, size.height);
-                let graph = demo::build_demo_graph(
-                    &gpu.device,
-                    size.width,
-                    size.height,
-                    target.config.format,
-                );
+                let graph =
+                    pipeline::build(&gpu.device, size.width, size.height, target.config.format);
                 let timestamps = tess_render::TimestampProfiler::new(&gpu.device, &gpu.queue);
                 if !timestamps.is_available() {
                     tracing::warn!("les timestamps GPU ne sont pas disponibles sur cet adaptateur");
@@ -186,7 +184,7 @@ impl Viewer {
         }
         if let Some(gfx) = &mut self.gfx {
             gfx.target.resize(&gfx.gpu.device, size.width, size.height);
-            gfx.graph = demo::build_demo_graph(
+            gfx.graph = pipeline::build(
                 &gfx.gpu.device,
                 size.width,
                 size.height,
@@ -276,6 +274,7 @@ impl Viewer {
 
         let device = &gfx.gpu.device;
         let queue = &gfx.gpu.queue;
+        gfx.graph.set_debug_view(self.settings.debug_view);
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("tess-frame"),
@@ -404,7 +403,7 @@ impl Viewer {
             Ok(mut target) => {
                 gfx.capture_supported = enable_surface_copy(&gfx.gpu, &mut target);
                 target.resize(&gfx.gpu.device, size.width, size.height);
-                gfx.graph = demo::build_demo_graph(
+                gfx.graph = pipeline::build(
                     &gfx.gpu.device,
                     size.width,
                     size.height,

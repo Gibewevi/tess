@@ -1,0 +1,30 @@
+struct FrameUniforms {
+    view: mat4x4<f32>,
+    proj: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    camera_pos_high: vec4<f32>,
+    camera_pos_low: vec4<f32>,
+    planet_center_rel: vec3<f32>,
+    planet_radius_m: f32,
+    sun_dir: vec4<f32>,
+    sun_illuminance: f32,
+    _sun_illuminance_pad0: f32,
+    _sun_illuminance_pad1: f32,
+    _sun_illuminance_pad2: f32,
+    sun_color: vec4<f32>,
+    exposure_ev100: f32,
+    time_s: f32,
+    frame_index: u32,
+    _frame_pad: u32,
+    resolution: vec2<u32>,
+    jitter: vec2<f32>,
+    debug_view: u32,
+    _debug_pad0: u32,
+    _debug_pad1: u32,
+    _debug_pad2: u32,
+};
+
+@group(0) @binding(0)
+var<uniform> frame: FrameUniforms;
