@@ -23,15 +23,11 @@ Statut : accepté par D1 le 2026-12-19. Références : cahier §1.3, §1.4, §3 
 - Cubemap d'altitude `R32Float` 6 × 2048² (preset Haut ; 1024² en Moyen) générée en compute au chargement, en mètres
   au-dessus du rayon nominal. Le détail fin au-delà de la résolution de la cubemap est procédural, à la volée, dans le
   vertex shader (même fonction de bruit, octaves supplémentaires).
-- Relief v0 (référence : `docs/research/R2-003-analyse-sandbox-odyssey.md`, à reproduire puis dépasser) :
-  1. **Continents en galettes** : direction déformée par domain warping basse fréquence, somme de masses gaussiennes
-     espacées + bruit de côte (2 octaves) ; seuil calé pour respecter `water_fraction` (percentile).
-  2. **Distance signée à la côte** (champ continu, filtré) : pilote le profil plage basse → falaise douce → plateau,
-     l'effacement des collines et des dômes près des côtes, l'écume et le bourrelet clair.
-  3. **Collines de prairie** : 1 octave, remappage `clamp(n·1,6+0,1,0,1)^1,5`, amplitude ≈ 0,008 R.
-  4. **Montagnes** : grappes de 2–3 dômes `h·(1−q)²·(1+0,6q)` soudés (`max + 0,25·(Σ−max)`), dans les terres profondes.
-  5. **Îlots** : disques paraboliques seuls / haricot / chapelet.
-  Interdits : bruit ridged, érosion, octaves hautes fréquences visibles depuis l'orbite.
+- Relief v0 : conception d'**ADR-005 §1 bis** (squelette tectonique simplifié → géographie variée → chaînes de
+  montagnes arrondies le long des frontières convergentes → distance signée à la côte et plages en palier → détail
+  basse fréquence séparé). Niveau de la mer par **percentile** pour respecter `water_fraction`. SandboxOdyssey
+  (`docs/research/R2-003-analyse-sandbox-odyssey.md`) donne le **ton** visé, pas les formules.
+  Interdits : bruit ridged, érosion réaliste, octaves hautes fréquences visibles depuis l'orbite.
 - Couleurs v0 : palette `ArtParams` interpolée par altitude, latitude et pente, mélange doux, micro-variation de teinte
   par bruit. Harmonie de palette et garde-fous de beauté : `engine/beauty` en P3+ ; en P1, palette fixe inspirée de
   l'illustration et de SandboxOdyssey (ADR-005 §5 : pastel saturé, montagnes mauves), recalibrée après AgX.
