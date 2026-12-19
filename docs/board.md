@@ -30,8 +30,8 @@ Sortie attendue : S01 qui retrouve le ton de l'illustration. Répartition des mo
 | T1.6 | Prototype rivage | A5 | Claude / 3 | — | ✅ Fusionné |
 | T1.1 | Cube-sphère + CDLOD + culling d'horizon | A2 | Claude / 3 | T1.0a/b | ✅ Fusionné |
 | T1.4 | HDR + tone mapping AgX | A6 | Claude / 3 | T1.0a | ✅ Fusionné |
-| T1.2 | Relief v0 + couleurs | A2 | Claude / 3 | T1.1 | 📋 Backlog |
-| T1.3 | Atmosphère v0 + éclairage différé v0 | A3 | Claude / 4 | T1.0a/b, T1.1 | 📋 Backlog |
+| T1.2 | Relief v0 + couleurs | A2 | Claude / 3 | T1.1 | 🔄 En cours |
+| T1.3 | Atmosphère v0 + éclairage différé v0 | A3 | Claude / 4 | T1.0a/b, T1.1 | ✅ Fusionné |
 | T1.7 | Galerie S01 + revues Q3/D2 | A9 + D3 | Claude / 2 | T1.2–T1.4 | 📋 Backlog |
 | RFC-001 | Ombres des bâtiments 5–20 km | AR2 + R2 | — | — | avant P3 |
 
@@ -56,3 +56,4 @@ triangle + capture déterministe + rapport de perf.
 - 2026-12-19 : le plugin Codex tronquait les tâches ; `codex exec` direct fonctionne (T1.0b du 1er coup). T1.6 prototype rivage fusionné (images dans prototypes/shore/out). Suite AR2 : ressource partagée « distance au rivage » à ajouter à rendering.md avant P4.
 - 2026-12-19 : T1.0a (Codex, codex exec) et T1.5 fusionnés. Critique Q3 nuages pour P3 : côtés verticaux, banding autour du soleil, cumulus trop uniformes ; texture de forme R8 précombinée avec mips (8 Mo RGBA8 > L2 de 6 Mo).
 - 2026-12-19 : T1.4 fusionné (0,10 ms). Correctif D3 du validateur (préfixe common.wgsl) : main cassé depuis T1.6, faute de vérification post-fusion — D3 lance désormais le workspace complet après chaque fusion. Suites A1 : exposure_ev100 en mode auto (compensation et non EV appliquée), README render (DebugPresent n'est plus le chemin de présentation). K=12,5 → image ~0,8 EV plus sombre, à juger en T1.7.
+- 2026-12-19 : T1.3 fusionné (image 1,5 ms). Suites : double anneau dans le limbe, voile gris, mesure d'exposition à pondérer (A6), fond bleu nuit. Pipeline : atmosphere.luts → planet → lighting → sky → post.

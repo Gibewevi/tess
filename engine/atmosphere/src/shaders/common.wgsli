@@ -1,0 +1,246 @@
+// Atmosphère (T1.3, Hillaire 2020) — déclarations communes : uniformes, milieu, phases, intersections,
+// paramétrages des LUTs. Composé après frame.wgsl ; le module hôte déclare `atmosphere` (groupe 1, liaison 0).
+// Toutes les positions sont relatives au centre de la planète, en mètres (f32).
+
+struct AtmosphereUniforms {
+    rayleigh_scattering: vec4<f32>, // xyz : β Rayleigh au sol (1/m) ; w : rayon du sol R (m)
+    mie_scattering: vec4<f32>,      // xyz : β Mie diffusion ; w : rayon du sommet (m)
+    mie_extinction: vec4<f32>,      // xyz : β Mie extinction ; w : g de Mie
+    ozone_absorption: vec4<f32>,    // xyz : absorption ozone au pic ; w : H Rayleigh (m)
+    ground_albedo: vec4<f32>,       // xyz : albédo moyen du sol (rebond) ; w : H Mie (m)
+    sun_illuminance: vec4<f32>,     // xyz : éclairement solaire hors atmosphère (lux, coloré) ; w : centre ozone (m)
+    sun_direction: vec4<f32>,       // xyz : direction vers le soleil ; w : demi-largeur ozone (m)
+    camera_position: vec4<f32>,     // xyz : caméra relative au centre (m) ; w : |caméra| (m)
+    style: vec4<f32>,               // x : rim_strength ; y : rayon angulaire du soleil (rad) ;
+                                    // z : douceur du terminateur (sinus) ; w : profondeur max des froxels (m)
+    options: vec4<f32>,             // x : pas du ray march de vue ; y : intensité des étoiles ;
+                                    // z : vue de debug LUT ; w : facteur de diffusion multiple
+    extra: vec4<f32>,               // x : caméra dans l'atmosphère (1/0) ; y : coupe froxel debug ;
+                                    // z : voile du disque (densité de vue au nadir) ; w : libre
+};
+
+const PI: f32 = 3.14159265358979;
+const TRANSMITTANCE_LUT_SIZE: vec2<f32> = vec2<f32>(256.0, 64.0);
+const MULTISCATTER_LUT_SIZE: f32 = 32.0;
+const SKY_VIEW_LUT_SIZE: vec2<f32> = vec2<f32>(192.0, 108.0);
+const IRRADIANCE_LUT_SIZE: f32 = 32.0;
+const IRRADIANCE_COEFFICIENTS: u32 = 6u;
+const AP_SLICES: f32 = 32.0;
+
+fn bottom_radius() -> f32 { return atmosphere.rayleigh_scattering.w; }
+fn top_radius() -> f32 { return atmosphere.mie_scattering.w; }
+fn mie_g() -> f32 { return atmosphere.mie_extinction.w; }
+fn rayleigh_scale_height() -> f32 { return atmosphere.ozone_absorption.w; }
+fn mie_scale_height() -> f32 { return atmosphere.ground_albedo.w; }
+fn sun_direction() -> vec3<f32> { return atmosphere.sun_direction.xyz; }
+fn sun_illuminance() -> vec3<f32> { return atmosphere.sun_illuminance.xyz; }
+fn camera_position() -> vec3<f32> { return atmosphere.camera_position.xyz; }
+
+struct Medium {
+    scattering: vec3<f32>,
+    extinction: vec3<f32>,
+    rayleigh: vec3<f32>,
+    mie: vec3<f32>,
+};
+
+// Profils de densité : exponentiels (Rayleigh, Mie), tente (ozone).
+fn sample_medium(altitude: f32) -> Medium {
+    let h = max(altitude, 0.0);
+    let rayleigh_density = exp(-h / rayleigh_scale_height());
+    let mie_density = exp(-h / mie_scale_height());
+    let ozone_density = max(0.0, 1.0 - abs(h - atmosphere.sun_illuminance.w) / atmosphere.sun_direction.w);
+    var m: Medium;
+    m.rayleigh = atmosphere.rayleigh_scattering.xyz * rayleigh_density;
+    m.mie = atmosphere.mie_scattering.xyz * mie_density;
+    m.scattering = m.rayleigh + m.mie;
+    m.extinction = m.rayleigh + atmosphere.mie_extinction.xyz * mie_density
+        + atmosphere.ozone_absorption.xyz * ozone_density;
+    return m;
+}
+
+fn rayleigh_phase(cos_theta: f32) -> f32 {
+    return 3.0 / (16.0 * PI) * (1.0 + cos_theta * cos_theta);
+}
+
+// Cornette-Shanks (Hillaire 2020).
+fn mie_phase(cos_theta: f32) -> f32 {
+    let g = mie_g();
+    let k = 3.0 / (8.0 * PI) * (1.0 - g * g) / (2.0 + g * g);
+    let denom = max(1.0 + g * g - 2.0 * g * cos_theta, 1e-4);
+    return k * (1.0 + cos_theta * cos_theta) / (denom * sqrt(denom));
+}
+
+// Intersection rayon/sphère centrée à l'origine : (t_proche, t_loin), ou (-1, -1) sans intersection.
+// Forme vectorielle (point le plus proche) : stable en f32 pour les rayons rasants vus de loin.
+fn ray_sphere(origin: vec3<f32>, dir: vec3<f32>, radius: f32) -> vec2<f32> {
+    let tc = -dot(origin, dir);
+    let closest = origin + dir * tc;
+    let d = length(closest);
+    let disc = (radius - d) * (radius + d);
+    if disc < 0.0 {
+        return vec2<f32>(-1.0);
+    }
+    let s = sqrt(disc);
+    return vec2<f32>(tc - s, tc + s);
+}
+
+// Ombre de la planète, adoucie : 0 sous l'horizon géométrique, 1 au-dessus, transition sur `style.z` (sinus de
+// l'angle) ; donne un terminateur et une ombre de la Terre dans l'atmosphère sans arête vive.
+fn planet_shadow(r: f32, mu_s: f32) -> f32 {
+    let ratio = clamp(bottom_radius() / r, 0.0, 1.0);
+    let cos_horizon = -sqrt(max(0.0, 1.0 - ratio * ratio));
+    let soft = max(atmosphere.style.z, 1e-4);
+    return smoothstep(cos_horizon - soft, cos_horizon + soft, mu_s);
+}
+
+// Coordonnées de texture ↔ intervalle unité, centrées sur les texels (Bruneton 2017).
+fn unit_to_texcoord(x: f32, n: f32) -> f32 {
+    return 0.5 / n + x * (1.0 - 1.0 / n);
+}
+
+fn texcoord_to_unit(u: f32, n: f32) -> f32 {
+    return (u - 0.5 / n) / (1.0 - 1.0 / n);
+}
+
+// LUT de transmittance : (r, μ) ↔ uv (Bruneton 2017 / Hillaire 2020). Les directions sous l'horizon sont ramenées
+// à l'horizon ; l'occultation par la planète est appliquée à part (`planet_shadow`).
+fn transmittance_uv(r_in: f32, mu: f32) -> vec2<f32> {
+    let bottom = bottom_radius();
+    let top = top_radius();
+    let r = clamp(r_in, bottom, top);
+    let h = sqrt(max(top * top - bottom * bottom, 0.0));
+    let rho = sqrt(max(r * r - bottom * bottom, 0.0));
+    let disc = r * r * (mu * mu - 1.0) + top * top;
+    let d = max(0.0, -r * mu + sqrt(max(disc, 0.0)));
+    let d_min = top - r;
+    let d_max = rho + h;
+    let x_mu = clamp((d - d_min) / max(d_max - d_min, 1e-3), 0.0, 1.0);
+    let x_r = rho / h;
+    return vec2<f32>(
+        unit_to_texcoord(x_mu, TRANSMITTANCE_LUT_SIZE.x),
+        unit_to_texcoord(x_r, TRANSMITTANCE_LUT_SIZE.y),
+    );
+}
+
+fn transmittance_params(uv: vec2<f32>) -> vec2<f32> {
+    let bottom = bottom_radius();
+    let top = top_radius();
+    let x_mu = texcoord_to_unit(uv.x, TRANSMITTANCE_LUT_SIZE.x);
+    let x_r = texcoord_to_unit(uv.y, TRANSMITTANCE_LUT_SIZE.y);
+    let h = sqrt(max(top * top - bottom * bottom, 0.0));
+    let rho = h * x_r;
+    let r = sqrt(rho * rho + bottom * bottom);
+    let d_min = top - r;
+    let d_max = rho + h;
+    let d = d_min + x_mu * (d_max - d_min);
+    var mu = 1.0;
+    if d > 0.0 {
+        mu = clamp((h * h - rho * rho - d * d) / (2.0 * r * d), -1.0, 1.0);
+    }
+    return vec2<f32>(r, mu);
+}
+
+// LUTs indexées par (cos zénith solaire, altitude) : diffusion multiple et irradiance du ciel.
+fn sun_altitude_uv(r: f32, mu_s: f32, size: f32) -> vec2<f32> {
+    let x = clamp(mu_s * 0.5 + 0.5, 0.0, 1.0);
+    let y = clamp((r - bottom_radius()) / (top_radius() - bottom_radius()), 0.0, 1.0);
+    return vec2<f32>(unit_to_texcoord(x, size), unit_to_texcoord(y, size));
+}
+
+fn sun_altitude_params(uv: vec2<f32>, size: f32) -> vec2<f32> {
+    let x = clamp(texcoord_to_unit(uv.x, size), 0.0, 1.0);
+    let y = clamp(texcoord_to_unit(uv.y, size), 0.0, 1.0);
+    return vec2<f32>(mix(bottom_radius(), top_radius(), y), x * 2.0 - 1.0);
+}
+
+// Base SH réelle restreinte aux 6 coefficients pairs en y (symétrie par rapport au plan vertical du soleil),
+// repère local : z = zénith, x = direction horizontale du soleil. Ordre : Y00, Y10, Y11, Y20, Y21, Y22.
+fn sh_basis(d: vec3<f32>) -> array<f32, 6> {
+    return array<f32, 6>(
+        0.282095,
+        0.488603 * d.z,
+        0.488603 * d.x,
+        0.315392 * (3.0 * d.z * d.z - 1.0),
+        1.092548 * d.x * d.z,
+        0.546274 * (d.x * d.x - d.y * d.y),
+    );
+}
+
+// Convolution par le lobe cosinus (Ramamoorthi & Hanrahan 2001) : Â0 = π, Â1 = 2π/3, Â2 = π/4.
+fn sh_cosine_lobe() -> array<f32, 6> {
+    return array<f32, 6>(PI, 2.0 * PI / 3.0, 2.0 * PI / 3.0, PI / 4.0, PI / 4.0, PI / 4.0);
+}
+
+// Repère local (x = soleil horizontal, y, z = zénith) en un point de direction `up`.
+fn local_frame(up: vec3<f32>, sun: vec3<f32>) -> mat3x3<f32> {
+    var x = sun - up * dot(sun, up);
+    let len = length(x);
+    if len < 1e-4 {
+        // Soleil au zénith/nadir : n'importe quel axe horizontal (symétrie de révolution).
+        let helper = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(up.x) > 0.9);
+        x = normalize(helper - up * dot(helper, up));
+    } else {
+        x = x / len;
+    }
+    let y = cross(up, x);
+    return mat3x3<f32>(x, y, up);
+}
+
+// Direction de vue (monde, relative caméra) du pixel `pixel` (centre de texel), via la matrice inverse.
+fn view_direction(pixel: vec2<f32>) -> vec3<f32> {
+    let res = vec2<f32>(frame.resolution);
+    let ndc = vec2<f32>(pixel.x / res.x * 2.0 - 1.0, 1.0 - pixel.y / res.y * 2.0);
+    // Reverse-Z : z = 1 sur le plan proche.
+    let p = frame.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
+    return normalize(p.xyz / p.w);
+}
+
+fn camera_forward() -> vec3<f32> {
+    return -vec3<f32>(frame.view[0][2], frame.view[1][2], frame.view[2][2]);
+}
+
+// Profondeur reverse-Z (plan lointain infini) → distance le long du rayon de vue.
+fn depth_to_distance(depth: f32, dir: vec3<f32>) -> f32 {
+    let view_z = frame.proj[3][2] / max(depth, 1e-30);
+    return view_z / max(dot(dir, camera_forward()), 1e-4);
+}
+
+// LUT de vue du ciel : uv ↔ (cos zénith de vue, cos angle vue/soleil projetés), Hillaire 2020 §5.3.
+fn sky_view_params(r: f32, uv_in: vec2<f32>) -> vec2<f32> {
+    let u = texcoord_to_unit(uv_in.x, SKY_VIEW_LUT_SIZE.x);
+    let v = texcoord_to_unit(uv_in.y, SKY_VIEW_LUT_SIZE.y);
+    let bottom = bottom_radius();
+    let v_horizon = sqrt(max(r * r - bottom * bottom, 0.0));
+    let beta = acos(clamp(v_horizon / r, -1.0, 1.0));
+    let zenith_horizon = PI - beta;
+    var view_cos: f32;
+    if v < 0.5 {
+        var c = 1.0 - 2.0 * v;
+        c = 1.0 - c * c;
+        view_cos = cos(zenith_horizon * c);
+    } else {
+        var c = v * 2.0 - 1.0;
+        c = c * c;
+        view_cos = cos(zenith_horizon + beta * c);
+    }
+    let light_view_cos = -(u * u * 2.0 - 1.0);
+    return vec2<f32>(view_cos, light_view_cos);
+}
+
+fn sky_view_uv(r: f32, view_cos: f32, light_view_cos: f32, hits_ground: bool) -> vec2<f32> {
+    let bottom = bottom_radius();
+    let v_horizon = sqrt(max(r * r - bottom * bottom, 0.0));
+    let beta = acos(clamp(v_horizon / r, -1.0, 1.0));
+    let zenith_horizon = PI - beta;
+    let view_angle = acos(clamp(view_cos, -1.0, 1.0));
+    var v: f32;
+    if !hits_ground {
+        let c = clamp(view_angle / zenith_horizon, 0.0, 1.0);
+        v = (1.0 - sqrt(max(1.0 - c, 0.0))) * 0.5;
+    } else {
+        let c = clamp((view_angle - zenith_horizon) / max(beta, 1e-5), 0.0, 1.0);
+        v = sqrt(c) * 0.5 + 0.5;
+    }
+    let u = sqrt(clamp(-light_view_cos * 0.5 + 0.5, 0.0, 1.0));
+    return vec2<f32>(unit_to_texcoord(u, SKY_VIEW_LUT_SIZE.x), unit_to_texcoord(v, SKY_VIEW_LUT_SIZE.y));
+}

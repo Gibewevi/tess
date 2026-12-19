@@ -1,0 +1,105 @@
+// Atmosphère — liaisons de lecture (groupe 1) et fonctions de haut niveau pour les passes qui composent l'image :
+// `atmosphere.sky` et `lighting.deferred`. Composé après frame.wgsl, common.wgsli, integrate.wgsli, ms_sample.wgsli.
+
+@group(1) @binding(0) var<uniform> atmosphere: AtmosphereUniforms;
+@group(1) @binding(1) var lut_sampler: sampler;
+@group(1) @binding(2) var transmittance_lut: texture_2d<f32>;
+@group(1) @binding(3) var multiscatter_lut: texture_2d<f32>;
+@group(1) @binding(4) var sky_view_lut: texture_2d<f32>;
+@group(1) @binding(5) var irradiance_lut: texture_2d<f32>;
+@group(1) @binding(6) var aerial_scattering_lut: texture_3d<f32>;
+@group(1) @binding(7) var aerial_transmittance_lut: texture_3d<f32>;
+
+fn camera_inside_atmosphere() -> bool {
+    return atmosphere.extra.x > 0.5;
+}
+
+// Éclairement du ciel (lux, coloré) reçu par une surface de normale `n` au point de rayon `r` et de zénith `up`.
+// Évaluation des 6 coefficients SH (repère local soleil/zénith) convolués par le lobe cosinus.
+fn sky_irradiance(r: f32, up: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let sun = sun_direction();
+    let basis_frame = local_frame(up, sun);
+    let n_local = vec3<f32>(dot(n, basis_frame[0]), dot(n, basis_frame[1]), dot(n, basis_frame[2]));
+    let uv = sun_altitude_uv(r, dot(up, sun), IRRADIANCE_LUT_SIZE);
+    let basis = sh_basis(n_local);
+    let lobe = sh_cosine_lobe();
+    var irradiance = vec3<f32>(0.0);
+    for (var k = 0u; k < IRRADIANCE_COEFFICIENTS; k++) {
+        let block_uv = vec2<f32>((f32(k) + uv.x) / f32(IRRADIANCE_COEFFICIENTS), uv.y);
+        let coefficient = textureSampleLevel(irradiance_lut, lut_sampler, block_uv, 0.0).rgb;
+        irradiance += coefficient * (lobe[k] * basis[k]);
+    }
+    return max(irradiance, vec3<f32>(0.0)) * sun_illuminance();
+}
+
+struct ViewScattering {
+    // Luminance diffusée entre la caméra et le point (cd/m²).
+    luminance: vec3<f32>,
+    transmittance: vec3<f32>,
+};
+
+fn sky_view_lookup(dir: vec3<f32>) -> vec3<f32> {
+    let cam = camera_position();
+    let r = atmosphere.camera_position.w;
+    let up = cam / r;
+    let view_cos = dot(dir, up);
+    let sun = sun_direction();
+    let dir_h = dir - up * view_cos;
+    let sun_h = sun - up * dot(sun, up);
+    var light_view_cos = 1.0;
+    if length(dir_h) > 1e-5 && length(sun_h) > 1e-5 {
+        light_view_cos = dot(normalize(dir_h), normalize(sun_h));
+    }
+    let hits_ground = ray_sphere(cam, dir, bottom_radius()).x > 0.0;
+    let uv = sky_view_uv(clamp(r, bottom_radius() + 1.0, top_radius() - 1.0), view_cos, light_view_cos, hits_ground);
+    return textureSampleLevel(sky_view_lut, lut_sampler, uv, 0.0).rgb;
+}
+
+// Diffusion le long du rayon de vue jusqu'à la distance `t` (1e30 : ciel). Caméra dans l'atmosphère : LUT de vue du
+// ciel (ciel) ou froxels (surface) ; depuis l'espace : ray march de la coquille (`options.x` pas).
+// `grazing` (0 = vue au nadir, 1 = rasante) module le voile sur le disque : densité de vue × mix(extra.z, 1,
+// grazing³) (accent pastel au centre, limbe physique au bord, continu avec les rayons de ciel).
+fn view_scattering(pixel: vec2<f32>, dir: vec3<f32>, t: f32, is_sky: bool, grazing: f32) -> ViewScattering {
+    var out: ViewScattering;
+    let cam = camera_position();
+    let max_froxel = atmosphere.style.w;
+    if camera_inside_atmosphere() && is_sky {
+        out.luminance = sky_view_lookup(dir);
+        let r = atmosphere.camera_position.w;
+        let hits_ground = ray_sphere(cam, dir, bottom_radius()).x > 0.0;
+        out.transmittance = select(sample_transmittance(r, dot(dir, cam / r)), vec3<f32>(0.0), hits_ground);
+    } else if camera_inside_atmosphere() && t < max_froxel {
+        let uv = pixel / vec2<f32>(frame.resolution);
+        var slice = sqrt(t / max_froxel) * AP_SLICES;
+        var weight = 1.0;
+        if slice < 0.5 {
+            weight = clamp(slice * 2.0, 0.0, 1.0);
+            slice = 0.5;
+        }
+        let uvw = vec3<f32>(uv, slice / AP_SLICES);
+        out.luminance = textureSampleLevel(aerial_scattering_lut, lut_sampler, uvw, 0.0).rgb * weight;
+        let transmittance = textureSampleLevel(aerial_transmittance_lut, lut_sampler, uvw, 0.0).rgb;
+        out.transmittance = mix(vec3<f32>(1.0), transmittance, weight);
+    } else {
+        let g = clamp(grazing, 0.0, 1.0);
+        let density_scale = select(mix(atmosphere.extra.z, 1.0, g * g * g), 1.0, is_sky);
+        // Rayon de « ciel » qui touche la sphère du niveau de la mer : liseré entre le niveau de la mer et le fond
+        // océanique dessiné (pas encore de surface d'eau, T1.6) → sol lambertien d'albédo moyen, sans liseré noir.
+        let flags = select(WITH_MULTISCATTER, WITH_MULTISCATTER | WITH_GROUND, is_sky);
+        let s = integrate_scattering_scaled(
+            cam, dir, sun_direction(), t, atmosphere.options.x, flags, density_scale,
+        );
+        out.luminance = s.luminance;
+        out.transmittance = s.transmittance;
+    }
+    out.luminance *= sun_illuminance();
+    return out;
+}
+
+// Renfort artistique du limbe (ArtParams::rim_strength) : multiplie la diffusion physique, d'autant plus que le
+// rayon est rasant (1 = physique pur). Aucune lumière ajoutée là où l'atmosphère ne diffuse pas : pas de halo
+// uniforme.
+fn rim_boost(grazing: f32) -> f32 {
+    let g = clamp(grazing, 0.0, 1.0);
+    return mix(1.0, atmosphere.style.x, g * g * g);
+}

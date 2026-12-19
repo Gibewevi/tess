@@ -1,0 +1,99 @@
+// lighting.deferred (T1.3) — éclairage différé v0 : lit le G-buffer et `scene.depth`, écrit la radiance des pixels
+// de surface dans `scene.color` (cd/m², unités de l'exposition automatique), perspective aérienne comprise.
+// Composé après frame.wgsl et les modules de lecture de l'atmosphère (groupe 1).
+//
+// - Soleil : éclairement hors atmosphère × transmittance (LUT) × ombre douce de la planète → chaud au crépuscule.
+// - Diffus : Lambert avec enveloppement léger (`night.w`), sol mat (aucun spéculaire hors eau).
+// - Ambiance : irradiance du ciel (SH, LUT) × teinte d'ombre bleu-lilas, + lumière nocturne froide faible.
+// - Eau (masque G-buffer) : surface lisse à la normale géométrique, GGX + Fresnel (reflet du soleil) et reflet du ciel.
+
+struct LightingUniforms {
+    ambient: vec4<f32>, // xyz : teinte des ombres (multiplie l'irradiance du ciel) ; w : force de l'ambiance
+    night: vec4<f32>,   // xyz : lumière nocturne (lux, colorée) ; w : enveloppement du diffus
+    water: vec4<f32>,   // x : force du reflet solaire ; y : rugosité de l'eau ; z : F0 ; w : reflet du ciel
+};
+
+@group(2) @binding(0) var<uniform> lighting: LightingUniforms;
+@group(2) @binding(1) var albedo_tex: texture_2d<f32>;
+@group(2) @binding(2) var normal_tex: texture_2d<f32>;
+@group(2) @binding(3) var material_tex: texture_2d<f32>;
+@group(2) @binding(4) var depth_tex: texture_depth_2d;
+@group(2) @binding(5) var color_out: texture_storage_2d<rgba16float, write>;
+
+const MAX_RADIANCE: f32 = 60000.0;
+
+fn ggx_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32, f0: f32) -> f32 {
+    let n_l = dot(n, l);
+    let half_sum = v + l;
+    let half_length = length(half_sum);
+    // Soleil sous l'horizon ou exactement à l'opposé de la vue : pas de reflet (et pas de NaN).
+    if n_l <= 0.0 || half_length < 1e-4 {
+        return 0.0;
+    }
+    let h = half_sum / half_length;
+    let n_v = max(dot(n, v), 1e-3);
+    let n_h = max(dot(n, h), 0.0);
+    let v_h = max(dot(v, h), 0.0);
+    let a = max(roughness * roughness, 1e-3);
+    let a2 = a * a;
+    let denom = n_h * n_h * (a2 - 1.0) + 1.0;
+    let d = a2 / (PI * denom * denom);
+    let k = a * 0.5;
+    let g = (n_l / (n_l * (1.0 - k) + k)) * (n_v / (n_v * (1.0 - k) + k));
+    let f = f0 + (1.0 - f0) * pow(1.0 - v_h, 5.0);
+    // BRDF × cos θ_l.
+    return d * g * f / (4.0 * n_v);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(color_out);
+    if id.x >= size.x || id.y >= size.y || frame.debug_view != 0u {
+        return;
+    }
+    let p = vec2<i32>(id.xy);
+    let depth = textureLoad(depth_tex, p, 0);
+    if depth <= 0.0 {
+        return;
+    }
+    let pixel = vec2<f32>(id.xy) + 0.5;
+    let dir = view_direction(pixel);
+    let t = depth_to_distance(depth, dir);
+    let position = camera_position() + dir * t;
+    let r_surface = length(position);
+    let up = position / r_surface;
+    let r = max(r_surface, bottom_radius() + 1.0);
+    let sun = sun_direction();
+    let mu_s = dot(up, sun);
+
+    let albedo_sample = textureLoad(albedo_tex, p, 0);
+    let albedo = albedo_sample.rgb;
+    let occlusion = albedo_sample.a;
+    let normal_sample = textureLoad(normal_tex, p, 0);
+    let water = textureLoad(material_tex, p, 0).g > 0.5;
+    // Eau : surface plane à la normale géométrique (le G-buffer porte la normale du fond).
+    let n = select(normalize(normal_sample.xyz), up, water);
+
+    let sun_light = sun_illuminance() * sun_transmittance(r, mu_s);
+    let wrap = lighting.night.w;
+    let diffuse = max(dot(n, sun) + wrap, 0.0) / (1.0 + wrap);
+    let sky = sky_irradiance(r, up, n) * lighting.ambient.xyz * lighting.ambient.w;
+    var radiance = albedo / PI * (sun_light * diffuse + (sky + lighting.night.xyz) * occlusion);
+
+    if water {
+        let v = -dir;
+        let n_v = max(dot(n, v), 1e-3);
+        let f0 = lighting.water.z;
+        let fresnel = f0 + (1.0 - f0) * pow(1.0 - n_v, 5.0);
+        let glint = ggx_specular(n, v, sun, lighting.water.y, f0) * lighting.water.x;
+        // Reflet du ciel : luminance moyenne du ciel dans la direction réfléchie ≈ irradiance / π.
+        let reflected = reflect(dir, n);
+        let sky_reflection = sky_irradiance(r, up, reflected) / PI * lighting.water.w;
+        radiance = radiance * (1.0 - fresnel) + sun_light * glint + sky_reflection * fresnel;
+    }
+
+    let grazing = 1.0 - clamp(dot(-dir, up), 0.0, 1.0);
+    let view = view_scattering(pixel, dir, t, false, grazing);
+    let color = radiance * view.transmittance + view.luminance * rim_boost(grazing);
+    textureStore(color_out, p, vec4<f32>(min(color, vec3<f32>(MAX_RADIANCE)), 1.0));
+}
