@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine/*", "tools/*"]
+members = ["engine/*", "tools/*", "prototypes/*"]
 
 [workspace.package]
 edition = "2021"

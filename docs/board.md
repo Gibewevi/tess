@@ -1,6 +1,6 @@
 # Tableau TESS — tenu par D3
 
-Jalon en cours : **P0 Fondations** (itération 0). Règle : aucun module visuel avant validation de P0.
+Jalon en cours : **P1 Silhouette**. P0 validé par le propriétaire le 2026-12-19.
 Max 6 agents qui codent en parallèle.
 
 | Ticket | Titre | Agent | Modèle / effort | Dépend de | Statut |
@@ -15,12 +15,28 @@ Max 6 agents qui codent en parallèle.
 | T0.5 | Viewer minimal | A8 | Claude (après 3 échecs Codex), revue Codex | T0.1, T0.2, T0.3 | ✅ Fusionné |
 | T0.4 | CI + capture déterministe | A9 | Claude (après 3 échecs Codex), revue Codex | T0.2 | ✅ Fusionné |
 
-## Prochain jalon (P1) et points ouverts
-| Élément | Type | Responsable | Échéance |
-|---|---|---|---|
-| T1.1 Cube-sphère + CDLOD | Ticket (critère de culling d'horizon inclus) | A2 / AR3 | P1 |
-| RFC-001 Ombres des bâtiments 5–20 km | RFC (voir `docs/research/R1-001-ombres-batiments.md`) | AR2 + R2 | **avant P3** |
+## P1 — Silhouette (en cours depuis le 2026-12-19, P0 validé par le propriétaire)
+Sortie attendue : S01 qui retrouve le ton de l'illustration. Répartition des modèles : voir `docs/studio/retro-P0.md`.
 
+| Ticket | Titre | Agent | Modèle / effort | Dépend de | Statut |
+|---|---|---|---|---|---|
+| ADR-004 | Descripteur v1, ressources partagées, FrameUniforms | D1 + AR1/2/3 | Claude / 4 | — | ✅ Accepté |
+| — | `docs/rendering.md` (AR2), `docs/procedural.md` (AR3) | AR2, AR3 | Claude / 4 | — | ✅ Accepté |
+| T1.0c | CI sans rendu logiciel | A9 | Claude / 1 | — | 🔄 En cours |
+| T1.0b | PlanetDescriptor v1 | A7 | Codex / 1 | ADR-004 | ⏳ Prêt |
+| T1.0a | Blackboard, FrameUniforms, DebugView, pipeline viewer | A1 | Codex / 2 | ADR-004 | ⏳ Prêt |
+| T1.5 | Prototype nuages isolés | A4 | Claude / 4 | — | ⏳ Prêt |
+| T1.6 | Prototype rivage | A5 | Claude / 3 | — | ⏳ Prêt |
+| T1.1 | Cube-sphère + CDLOD + culling d'horizon | A2 | Claude / 3 | T1.0a/b | 📋 Backlog |
+| T1.4 | HDR + tone mapping AgX | A6 | Claude / 3 | T1.0a | 📋 Backlog |
+| T1.2 | Relief v0 + couleurs | A2 | Claude / 3 | T1.1 | 📋 Backlog |
+| T1.3 | Atmosphère v0 + éclairage différé v0 | A3 | Claude / 4 | T1.0a/b, T1.1 | 📋 Backlog |
+| T1.7 | Galerie S01 + revues Q3/D2 | A9 + D3 | Claude / 2 | T1.2–T1.4 | 📋 Backlog |
+| RFC-001 | Ombres des bâtiments 5–20 km | AR2 + R2 | — | — | avant P3 |
+
+Vagues : (1) T1.0c, puis Codex T1.0b → T1.0a seul ; (2) T1.5, T1.6, T1.1, T1.4 en parallèle ; (3) T1.2, T1.3 ; (4) T1.7.
+
+## P0 — historique
 ## Ordre de fusion prévu
 T0.3 et T0.1 (parallèle) → T0.2 → T0.5 et T0.4 (parallèle) → **démo P0** au propriétaire :
 triangle + capture déterministe + rapport de perf.
@@ -35,3 +51,4 @@ triangle + capture déterministe + rapport de perf.
 - 2026-12-19 : T0.4 fusionné (hash identique 130831a8836a6d19 en Vulkan et DX12 ; 0,081 ms GPU/image). Cause probable des arrêts Codex : verrou global du cache Cargo quand un autre agent compile → une seule compilation à la fois.
 - 2026-12-19 : T0.5 : 3 arrêts prématurés de Codex, dont un seul en exécution → réattribué à Claude. Bilan P0 Codex : T0.3 et T0.2 réussis, T0.1 en 3 essais, T0.4 et T0.5 réattribués. À examiner en rétrospective (répartition des modèles, §11.3).
 - 2026-12-19 : T0.5 fusionné. **Tous les tickets P0 sont fusionnés.** Suites notées : échec d'écriture PNG à remonter dans l'UI ; passe egui hors graphe (pas de timestamp GPU). Démo P0 à présenter au propriétaire.
+- 2026-12-19 : **P0 validé par le propriétaire.** Rétrospective P0 (`docs/studio/retro-P0.md`), ADR-004, architecture rendu/procédural, tickets P1 écrits.
