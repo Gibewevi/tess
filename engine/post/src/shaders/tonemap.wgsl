@@ -51,8 +51,16 @@ struct PostParams {
     compensation_ev: f32,
     look: u32,
     target_is_srgb: u32,
+    centre_sigma: f32,
+    centre_edge_weight: f32,
+    sky_weight: f32,
+    space_floor_log2: f32,
+    highlight_fraction: f32,
+    highlight_max_ev: f32,
+    meter_bias_ev: f32,
     _pad0: u32,
     _pad1: u32,
+    _pad2: u32,
 };
 
 struct ExposureState {
@@ -62,8 +70,8 @@ struct ExposureState {
     exposure: f32,
     valid: u32,
     pixel_count: u32,
-    _pad0: u32,
-    _pad1: u32,
+    meter_ev100: f32,
+    highlight_ev100: f32,
 };
 
 @group(1) @binding(0) var<uniform> params: PostParams;
