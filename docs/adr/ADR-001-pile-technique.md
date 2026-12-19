@@ -26,5 +26,10 @@ jamais une version locale.
 - Pas de bindless garanti sur DX12 via wgpu → atlas/tableaux de textures.
 - Formats : `Rgba16Float` comme cible HDR partout (§6.8) ; `R32Float` filtrable non garanti → filtrage manuel si absent.
 
+## Portabilité future (consoles)
+Hors périmètre en phase 1 (décision propriétaire, par RFC, après P7). Pour ne pas fermer la porte : aucune
+fonctionnalité native propre à un back-end (extensions Vulkan, API DX12 brute via `as_hal`) en dehors de `engine/gpu`,
+et shaders uniquement en WGSL.
+
 ## Alternatives écartées
 Vulkan/DX12 natifs (coût x3, deux back-ends à maintenir), moteurs existants (interdits), Bevy (interdit).

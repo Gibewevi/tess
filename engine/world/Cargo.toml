@@ -9,3 +9,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+glam = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+ron = { workspace = true }
