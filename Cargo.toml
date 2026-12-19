@@ -38,6 +38,7 @@ tess-core = { path = "engine/core" }
 tess-gpu = { path = "engine/gpu" }
 tess-render = { path = "engine/render" }
 tess-world = { path = "engine/world" }
+tess-planet = { path = "engine/planet" }
 tess-space = { path = "engine/space" }
 tess-post = { path = "engine/post" }
 tess-capture = { path = "tools/capture" }

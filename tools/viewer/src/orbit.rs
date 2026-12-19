@@ -2,8 +2,9 @@
 use glam::{DMat3, DQuat, DVec3};
 use tess_world::CameraState;
 
-/// Distance minimale au centre (m) : légèrement au-dessus d'un rayon terrestre.
-pub const MIN_DISTANCE_M: f64 = 6.5e6;
+/// Distance minimale au centre (m) : 0,05 R au-dessus d'une planète de rayon 100 km (ADR-005, provisoire :
+/// à rendre relative au rayon du descripteur).
+pub const MIN_DISTANCE_M: f64 = 1.05e5;
 /// Distance maximale au centre (m).
 pub const MAX_DISTANCE_M: f64 = 1.0e9;
 const PITCH_LIMIT_RAD: f64 = 89.0 * std::f64::consts::PI / 180.0;
@@ -32,7 +33,7 @@ impl Default for OrbitCamera {
         Self {
             yaw_rad: 0.0,
             pitch_rad: 0.3,
-            distance_m: 2.0e7,
+            distance_m: 3.14e5,
             fov_y_rad: 50f32.to_radians(),
             yaw_velocity: 0.0,
             pitch_velocity: 0.0,
