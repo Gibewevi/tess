@@ -15,7 +15,9 @@ Dépendances entre crates (sens unique) : `core ← gpu ← render`, `core ← w
 Aucun crate `engine/*` ne dépend de `tools/*`.
 
 ## Render graph v0
-- Graphe **reconstruit à chaque image** (coût négligeable à < 50 passes), compilé en liste ordonnée.
+- Graphe **recompilé à chaque changement de configuration** (résolution, preset, activation d'une feature ou d'une vue de
+  debug) et réutilisé tel quel entre ces changements, compilé en liste ordonnée. *Amendement D1 du 2026-12-19, constaté
+  à la revue de T0.2 : moins coûteux que la reconstruction à chaque image et sans perte de souplesse.*
 - Chaque `RenderFeature` **déclare** ses ressources (textures/buffers transitoires ou importés) en lecture/écriture via
   `GraphBuilder`, puis **exécute** avec un `PassContext` (encoder, ressources résolues, `FrameContext`).
 - Le graphe : tri topologique par dépendances lecture-après-écriture, élimination des passes dont aucune sortie n'est

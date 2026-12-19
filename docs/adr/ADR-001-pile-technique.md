@@ -16,6 +16,7 @@
 | Hash déterministe | implémentation maison PCG32 + xxhash64 dans `engine/core` (pas de dépendance) |
 
 `pollster`, `tracing-subscriber`, `egui-wgpu`, `egui-winit`, `tracy-client` sont ajoutés à la liste autorisée par le présent ADR.
+`serde_json` est ajouté le 2026-12-19 (amendement D1) : les rapports de benchmark doivent être en JSON (§7).
 Les versions sont fixées une fois pour toutes dans `[workspace.dependencies]` du `Cargo.toml` racine ; un crate n'ajoute
 jamais une version locale.
 
