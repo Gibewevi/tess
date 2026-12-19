@@ -1,12 +1,14 @@
-//! `PlanetFeature` : passes GPU `planet.lod_select` (compute), `planet.gbuffer` (raster indirect) et
-//! `planet.debug_view` (compute, vues de debug → `scene.color`).
-use crate::bounds::{table_len, HeightTable};
+//! `PlanetFeature` : passes GPU `planet.generate` (compute, seulement quand le relief change),
+//! `planet.lod_select` (compute), `planet.gbuffer` (raster indirect) et `planet.debug_view` (compute, vues de
+//! debug → `scene.color`).
 use crate::cube::{TILE_QUADS, TILE_VERTICES};
-use crate::noise::{ReliefParams, NOISE_LIPSCHITZ};
+use crate::gpu_terrain::{bounds_bytes, PlanetUniforms, TerrainGpu};
+use crate::terrain::Terrain;
 use crate::{PlanetStats, SharedPlanetControls};
 use glam::DVec3;
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc;
+use std::sync::Arc;
 use tess_render::{
     FrameUniforms, GraphBuilder, PassContext, PassKind, RenderFeature, ResolvedResource,
     ResourceId, TextureDesc,
@@ -31,6 +33,7 @@ const COARSE_DRAW_OFFSET: u64 = 32;
 const STAGING_BYTES: u64 = QUEUE_HEADER_BYTES + DRAW_ARGS_BYTES;
 const STAGING_SLOTS: usize = 3;
 
+pub const PASS_GENERATE: &str = "planet.generate";
 pub const PASS_LOD_SELECT: &str = "planet.lod_select";
 pub const PASS_GBUFFER: &str = "planet.gbuffer";
 pub const PASS_DEBUG_VIEW: &str = "planet.debug_view";
@@ -44,29 +47,6 @@ pub fn shader_source(pass: &str) -> String {
         _ => panic!("passe inconnue {pass}"),
     };
     format!("{FRAME_WGSL}\n{COMMON_WGSL}\n{body}")
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct PlanetUniforms {
-    lod_camera_high: [f32; 4],
-    lod_camera_low: [f32; 4],
-    radius_m: f32,
-    amplitude_m: f32,
-    occluder_radius_m: f32,
-    lod_factor: f32,
-    base_frequency: f32,
-    gain: f32,
-    weight_sum: f32,
-    morph_ratio: f32,
-    seed: u32,
-    octaves: u32,
-    max_level: u32,
-    node_capacity: u32,
-    tile_capacity: u32,
-    preview: u32,
-    lipschitz: f32,
-    _pad: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -90,10 +70,27 @@ struct StagingSlot {
     state: SlotState,
 }
 
+/// Ce qui a servi à remplir la cubemap (régénérée si l'un change).
+#[derive(Clone)]
+struct GeneratedKey {
+    terrain: Arc<Terrain>,
+    height_scale_m: f32,
+    flat_ocean: bool,
+}
+
+impl PartialEq for GeneratedKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.terrain, &other.terrain)
+            && self.height_scale_m == other.height_scale_m
+            && self.flat_ocean == other.flat_ocean
+    }
+}
+
 struct Runtime {
     frozen_camera: Option<DVec3>,
-    /// Table des bornes d'altitude et relief pour lequel elle a été calculée (recalculée si le relief change).
-    table: Option<(ReliefParams, HeightTable)>,
+    /// Relief courant et relief déjà présent dans la cubemap.
+    current: Option<GeneratedKey>,
+    generated: Option<GeneratedKey>,
     staging: Vec<StagingSlot>,
 }
 
@@ -102,6 +99,8 @@ pub struct PlanetFeature {
     width: u32,
     height: u32,
     ids: Cell<Option<Ids>>,
+    /// Résultat de `update_uniforms` (passe `planet.generate`) pour `planet.lod_select`.
+    reselect: Cell<(bool, u32)>,
     runtime: RefCell<Runtime>,
     uniforms: wgpu::Buffer,
     queue_buffer: wgpu::Buffer,
@@ -118,7 +117,7 @@ pub struct PlanetFeature {
     /// Liste fine puis liste morphée.
     terrain_bind_groups: [wgpu::BindGroup; 2],
     dispatch_args: wgpu::Buffer,
-    height_bounds: wgpu::Buffer,
+    terrain_gpu: TerrainGpu,
 }
 
 fn buffer_entry(
@@ -226,6 +225,16 @@ impl PlanetFeature {
             label: Some("planet-lod-setup-layout"),
             entries: &[uniform_entry, storage_rw(1), storage_rw(3), storage_rw(4)],
         });
+        let height_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        };
         let select_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("planet-lod-select-layout"),
             entries: &[
@@ -238,8 +247,10 @@ impl PlanetFeature {
                     compute,
                     wgpu::BufferBindingType::Storage { read_only: true },
                 ),
+                height_entry(6, compute),
             ],
         });
+        let fragment = wgpu::ShaderStages::FRAGMENT;
         let terrain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("planet-terrain-layout"),
             entries: &[
@@ -249,6 +260,23 @@ impl PlanetFeature {
                     wgpu::ShaderStages::VERTEX,
                     wgpu::BufferBindingType::Storage { read_only: true },
                 ),
+                height_entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let float = wgpu::TextureSampleType::Float { filterable: false };
@@ -394,9 +422,16 @@ impl PlanetFeature {
         let height_bounds = tess_gpu::create_buffer(
             device,
             "planet-height-bounds",
-            (table_len() * 8) as u64,
+            bounds_bytes(),
             storage | wgpu::BufferUsages::COPY_DST,
         );
+        let terrain_gpu = TerrainGpu::new(device, &uniforms, &height_bounds);
+        let fields_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("planet-fields"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let indices = tile_indices();
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("planet-tile-indices"),
@@ -434,6 +469,10 @@ impl PlanetFeature {
                 entry(2, &tiles),
                 entry(3, &draw_args),
                 entry(5, &height_bounds),
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&terrain_gpu.height_view),
+                },
             ],
         });
         let list_bytes = u64::from(TILE_CAPACITY) * 16;
@@ -451,6 +490,18 @@ impl PlanetFeature {
                             size: wgpu::BufferSize::new(list_bytes),
                         }),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&terrain_gpu.height_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&terrain_gpu.fields_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&fields_sampler),
+                    },
                 ],
             })
         });
@@ -460,9 +511,11 @@ impl PlanetFeature {
             width,
             height,
             ids: Cell::new(None),
+            reselect: Cell::new((true, 0)),
             runtime: RefCell::new(Runtime {
                 frozen_camera: None,
-                table: None,
+                current: None,
+                generated: None,
                 staging,
             }),
             uniforms,
@@ -479,17 +532,20 @@ impl PlanetFeature {
             select_bind_group,
             terrain_bind_groups,
             dispatch_args,
-            height_bounds,
+            terrain_gpu,
         }
     }
 }
 
 impl PlanetFeature {
-    /// Met à jour les uniformes ; renvoie `true` si la sélection doit être recalculée.
+    /// Met à jour les uniformes (et le relief CPU si besoin) ; renvoie `true` si la sélection doit être
+    /// recalculée, et le niveau LOD maximal.
     fn update_uniforms(&self, context: &PassContext<'_, '_>) -> (bool, u32) {
         let mut controls = self.controls.lock().expect("contrôles planète");
+        let terrain = controls.current_terrain();
         let settings = controls.settings.clone();
         let params = settings.lod_params();
+        let height_scale_m = settings.height_scale_m();
         let camera = context.frame.camera.position;
         let mut runtime = self.runtime.borrow_mut();
         let lod_camera = if settings.freeze_lod {
@@ -498,47 +554,72 @@ impl PlanetFeature {
             runtime.frozen_camera = None;
             camera
         };
-        let relief = params.relief;
-        if runtime
-            .table
-            .as_ref()
-            .is_none_or(|(built, _)| *built != relief)
-        {
-            let table = HeightTable::build(&relief);
-            context
-                .queue
-                .write_buffer(&self.height_bounds, 0, bytemuck::cast_slice(&table.bounds));
-            runtime.table = Some((relief, table));
-        }
-        let occluder_radius = params.occluder_radius(runtime.table.as_ref().map(|(_, t)| t));
+        runtime.current = Some(GeneratedKey {
+            terrain: terrain.clone(),
+            height_scale_m: height_scale_m as f32,
+            flat_ocean: settings.flat_ocean,
+        });
         drop(runtime);
+        // Sphère occultante : point le plus bas affiché (mer plate : le niveau 0).
+        let lowest = if settings.flat_ocean {
+            0.0
+        } else {
+            f64::from(terrain.min_height_frac()) * height_scale_m
+        };
         let (high, low) = split_f64(lod_camera);
+        let mut palette = [[0.0f32; 4]; 8];
+        for (out, color) in palette.iter_mut().zip(settings.palette) {
+            *out = [color[0], color[1], color[2], 1.0];
+        }
         let uniforms = PlanetUniforms {
             lod_camera_high: high,
             lod_camera_low: low,
+            palette,
             radius_m: params.radius_m as f32,
-            amplitude_m: relief.amplitude_m,
-            occluder_radius_m: occluder_radius as f32,
+            height_scale_m: height_scale_m.max(1e-3) as f32,
+            occluder_radius_m: (params.radius_m + lowest.min(0.0) - 1.0) as f32,
             lod_factor: params.lod_factor as f32,
-            base_frequency: relief.base_frequency,
-            gain: relief.gain,
-            weight_sum: relief.weight_sum(),
             morph_ratio: params.morph_ratio as f32,
-            seed: relief.seed,
-            octaves: relief.octaves,
             max_level: params.max_level,
             node_capacity: NODE_CAPACITY,
             tile_capacity: TILE_CAPACITY,
-            preview: u32::from(settings.preview_shading),
-            lipschitz: NOISE_LIPSCHITZ,
-            _pad: 0,
+            _reserved: 0,
+            hill_seed: terrain.hill_seed,
+            flat_ocean: u32::from(settings.flat_ocean),
+            eval_count: 0,
         };
         context
             .queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
-        let ground = crate::lod::height_at(camera, &relief);
+        let mut ground =
+            f64::from(terrain.height_frac(camera.normalize().as_vec3())) * height_scale_m;
+        if settings.flat_ocean {
+            ground = ground.max(0.0);
+        }
         controls.stats.camera_altitude_m = camera.length() - params.radius_m - ground;
         (!settings.freeze_lod, params.max_level)
+    }
+
+    /// Remplit la cubemap d'altitude, les champs et la table des bornes si le relief a changé.
+    fn execute_generate(&self, context: &mut PassContext<'_, '_>) {
+        let (reselect, max_level) = self.update_uniforms(context);
+        self.reselect.set((reselect, max_level));
+        let mut runtime = self.runtime.borrow_mut();
+        if runtime.generated == runtime.current {
+            return;
+        }
+        let Some(current) = runtime.current.clone() else {
+            return;
+        };
+        if runtime
+            .generated
+            .as_ref()
+            .is_none_or(|g| !Arc::ptr_eq(&g.terrain, &current.terrain))
+        {
+            self.terrain_gpu.upload(context.queue, &current.terrain);
+        }
+        self.terrain_gpu.encode_generate(context.encoder);
+        runtime.generated = Some(current);
     }
 
     /// Lecture asynchrone des compteurs de sélection (aucune attente GPU).
@@ -570,8 +651,10 @@ impl PlanetFeature {
                         if let Some(stats) = stats {
                             let mut controls = self.controls.lock().expect("contrôles planète");
                             let altitude = controls.stats.camera_altitude_m;
+                            let generation = controls.stats.generation;
                             controls.stats = PlanetStats {
                                 camera_altitude_m: altitude,
+                                generation,
                                 ..stats
                             };
                         }
@@ -605,7 +688,7 @@ impl PlanetFeature {
     }
 
     fn execute_lod_select(&self, context: &mut PassContext<'_, '_>) {
-        let (reselect, max_level) = self.update_uniforms(context);
+        let (reselect, max_level) = self.reselect.get();
         if reselect {
             let mut pass = context
                 .encoder
@@ -731,6 +814,7 @@ fn decode_stats(words: &[u32]) -> PlanetStats {
         drawn_per_level,
         area_fraction,
         camera_altitude_m: 0.0,
+        generation: None,
     }
 }
 
@@ -742,7 +826,9 @@ impl RenderFeature for PlanetFeature {
     fn declare(&self, graph: &mut GraphBuilder) {
         let target = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let desc = |format| TextureDesc::new(self.width, self.height, format, target);
+        let generate = graph.add_pass(PASS_GENERATE, PassKind::Compute, false);
         let lod = graph.add_pass(PASS_LOD_SELECT, PassKind::Compute, false);
+        graph.depends_on(lod, generate);
         let albedo =
             graph.create_shared("gbuffer.albedo", desc(wgpu::TextureFormat::Rgba8UnormSrgb));
         let normal = graph.create_shared("gbuffer.normal", desc(wgpu::TextureFormat::Rgba16Float));
@@ -756,6 +842,7 @@ impl RenderFeature for PlanetFeature {
             graph.write(gbuffer, resource);
         }
         graph.depends_on(gbuffer, lod);
+        graph.depends_on(gbuffer, generate);
         let color = graph.shared("scene.color");
         let debug_view = graph.add_pass(PASS_DEBUG_VIEW, PassKind::Compute, false);
         for resource in [albedo, normal, material, depth, debug] {
@@ -775,6 +862,7 @@ impl RenderFeature for PlanetFeature {
     fn execute(&self, context: &mut PassContext<'_, '_>) {
         let ids = self.ids.get().expect("ressources planète déclarées");
         match context.pass_name {
+            PASS_GENERATE => self.execute_generate(context),
             PASS_LOD_SELECT => self.execute_lod_select(context),
             PASS_GBUFFER => self.execute_gbuffer(context, ids),
             PASS_DEBUG_VIEW => self.execute_debug_view(context, ids),
@@ -789,13 +877,19 @@ mod tests {
 
     #[test]
     fn uniforms_layout_matches_wgsl() {
-        assert_eq!(std::mem::size_of::<PlanetUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<PlanetUniforms>(), 208);
     }
 
     #[test]
     fn composed_shaders_validate_with_naga() {
-        for pass in [PASS_LOD_SELECT, PASS_GBUFFER, PASS_DEBUG_VIEW] {
-            let source = shader_source(pass);
+        let sources = [PASS_LOD_SELECT, PASS_GBUFFER, PASS_DEBUG_VIEW]
+            .map(|pass| (pass, shader_source(pass)))
+            .into_iter()
+            .chain([
+                ("generate", crate::gpu_terrain::generation_source(false)),
+                ("reduce", crate::gpu_terrain::generation_source(true)),
+            ]);
+        for (pass, source) in sources {
             let module = naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|e| panic!("{}", e.emit_to_string_with_path(&source, pass)));
             naga::valid::Validator::new(
@@ -811,7 +905,7 @@ mod tests {
     fn wgsl_constants_mirror_rust() {
         let lod = shader_source(PASS_LOD_SELECT);
         assert!(lod.contains(&format!(
-            "const TABLE_LEVEL: u32 = {}u;",
+            "const TABLE_LEVEL: u32 = {}u; // miroir de bounds.rs",
             crate::bounds::TABLE_LEVEL
         )));
         assert!(lod.contains(&format!(
@@ -822,6 +916,39 @@ mod tests {
             "const CAP_ANGLE_MARGIN: f32 = {:e};",
             crate::lod::CAP_ANGLE_MARGIN
         )));
+        let reduce = crate::gpu_terrain::generation_source(true);
+        assert!(reduce.contains(&format!(
+            "const TABLE_LEVEL: u32 = {}u;",
+            crate::bounds::TABLE_LEVEL
+        )));
+        use crate::terrain as t;
+        let generate = crate::gpu_terrain::generation_source(false);
+        for (name, value) in [
+            ("BEACH_WIDTH", t::BEACH_WIDTH),
+            ("BEACH_HEIGHT", t::BEACH_HEIGHT),
+            ("STEP_WIDTH", t::STEP_WIDTH),
+            ("STEP_HEIGHT", t::STEP_HEIGHT),
+            ("RELIEF_FADE", t::RELIEF_FADE),
+            ("SHELF_RAMP", t::SHELF_RAMP),
+            ("SHELF_DEPTH", t::SHELF_DEPTH),
+            ("SHELF_WIDTH", t::SHELF_WIDTH),
+            ("DROP_WIDTH", t::DROP_WIDTH),
+            ("HILL_HEIGHT", t::HILL_HEIGHT),
+            ("HILL_FREQUENCY", t::HILL_FREQUENCY),
+            ("LUMP_AMOUNT", t::LUMP_AMOUNT),
+            ("LUMP_FREQUENCY", t::LUMP_FREQUENCY),
+        ] {
+            let line = format!("const {name}: f32 = {value:?};");
+            assert!(generate.contains(&line), "{line} absent du WGSL");
+        }
+        for (name, value) in [
+            ("STRUCTURE_CELLS", t::STRUCTURE_CELLS),
+            ("APRON", t::APRON),
+            ("STRUCTURE_SIDE", t::STRUCTURE_SIDE),
+        ] {
+            let line = format!("const {name}: u32 = {value}u;");
+            assert!(generate.contains(&line), "{line} absent du WGSL");
+        }
     }
 
     #[test]

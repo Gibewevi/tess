@@ -4,13 +4,14 @@
 //!    continentales ou océaniques, chacune animée d'une rotation (vecteur ω) ; le mouvement relatif type chaque
 //!    frontière (convergente, divergente, transformante).
 //! 2. **Grille de structure** (CPU, 6 × 389² texels avec bordure) : croûte (plaques + bruit continental déformé →
-//!    baies, péninsules), chaînes de montagnes arrondies le long des frontières convergentes, arcs insulaires,
-//!    chaînes de points chauds (archipels), rifts ; niveau de la mer par percentile (`water_fraction`) ; distance
+//!    baies, péninsules), altitude absolue (abysses, talus, plate-forme, dorsales, fosses, canyons), chaînes de
+//!    montagnes arrondies le long des frontières convergentes, arcs insulaires, chaînes de points chauds, rifts ;
+//!    niveau de la mer par percentile de l'altitude (`water_fraction`, 0 à 1) ; distance
 //!    signée exacte à la côte (segments du trait de côte) ; humidité. Opérations non locales (percentile, distance)
 //!    possibles parce que la grille est sur CPU : c'est là que P5 ajoutera rivières et érosion stylisée.
-//! 3. **Forme finale** ([`Terrain::height_frac`]) : B-spline cubique de la grille + profil côtier (plage en
-//!    palier, plateau continental) + détail de collines basse fréquence. Exécutée à l'identique sur GPU
-//!    (`shaders/generate.wgsli`) pour remplir la cubemap d'altitude ; ce module en est le miroir CPU (`height_at`).
+//! 3. **Forme finale** ([`Terrain::height_frac`]) : B-spline cubique de la grille + profil côtier (rampe de
+//!    plage douce, plateau continental) + bosses des montagnes et collines basse fréquence. Exécutée à
+//!    l'identique sur GPU (`shaders/generate.wgsli`) pour remplir la cubemap d'altitude ; ce module en est le miroir CPU (`height_at`).
 //!
 //! Tout est fonction pure de `(seed, TerrainParams, GENERATOR_VERSION)` : sous-graines `xxhash64`, PCG32,
 //! parallélisme par plages d'indices (résultat indépendant du nombre de threads).
@@ -31,10 +32,10 @@ pub const CHANNELS: usize = 8;
 pub mod channel {
     /// Distance signée à la côte (+ terre, − mer), bornée à ± [`super::COAST_DISTANCE_MAX`].
     pub const COAST: usize = 0;
-    /// Relief des terres au-dessus de la plaine côtière (montagnes + plateaux), ≥ 0.
-    pub const RELIEF: usize = 1;
-    /// Profondeur du fond océanique loin des côtes, > 0.
-    pub const DEPTH: usize = 2;
+    /// Altitude absolue moins niveau de la mer (signée : + terres, − fonds).
+    pub const ELEVATION: usize = 1;
+    /// Masque de croûte océanique 0..1 (fonds, talus, abysses).
+    pub const OCEANIC: usize = 2;
     /// Masque de montagne 0..1 (roche, neige).
     pub const UPLIFT: usize = 3;
     /// Humidité 0..1 (biomes).
@@ -50,15 +51,15 @@ pub mod channel {
 // ---- Profil final (fractions de R), miroir de shaders/generate.wgsli (test `wgsl_constants_mirror_rust`) ----
 
 /// Largeur de la plage (terrasse de sable).
-pub const BEACH_WIDTH: f32 = 0.010;
+pub const BEACH_WIDTH: f32 = 0.014;
 /// Hauteur de la terrasse de plage.
 pub const BEACH_HEIGHT: f32 = 0.0020;
-/// Largeur de la marche arrondie entre plage et plaine (« palier »).
-pub const STEP_WIDTH: f32 = 0.007;
-/// Hauteur de la marche.
-pub const STEP_HEIGHT: f32 = 0.0045;
+/// Largeur ajoutée à la plage pour la rampe douce vers l'arrière-pays.
+pub const STEP_WIDTH: f32 = 0.014;
+/// Hauteur ajoutée par la rampe (au-dessus de la plage).
+pub const STEP_HEIGHT: f32 = 0.003;
 /// Distance d'effacement du relief vers le rivage.
-pub const RELIEF_FADE: f32 = 0.035;
+pub const RELIEF_FADE: f32 = 0.055;
 /// Largeur de la rampe vers le plateau continental immergé.
 pub const SHELF_RAMP: f32 = 0.006;
 /// Profondeur du plateau continental (eau turquoise).
@@ -68,9 +69,13 @@ pub const SHELF_WIDTH: f32 = 0.022;
 /// Largeur du talus vers le fond océanique.
 pub const DROP_WIDTH: f32 = 0.025;
 /// Amplitude des collines (détail basse fréquence, terres seulement).
-pub const HILL_HEIGHT: f32 = 0.006;
+pub const HILL_HEIGHT: f32 = 0.004;
 /// Fréquence des collines (cycles par rayon).
-pub const HILL_FREQUENCY: f32 = 8.0;
+pub const HILL_FREQUENCY: f32 = 7.0;
+/// Modelé des montagnes : bosses arrondies (± `LUMP_AMOUNT` du relief, masquées par le soulèvement).
+pub const LUMP_AMOUNT: f32 = 0.3;
+/// Fréquence des bosses (cycles par rayon).
+pub const LUMP_FREQUENCY: f32 = 14.0;
 /// Borne de la distance à la côte stockée.
 pub const COAST_DISTANCE_MAX: f32 = 0.06;
 
@@ -79,9 +84,9 @@ pub const COAST_DISTANCE_MAX: f32 = 0.06;
 /// Plaques au plus (taille des tableaux de travail).
 const MAX_PLATES: usize = 16;
 /// Température du mélange doux de croûte entre plaques (unités de produit scalaire).
-const CRUST_TAU: f32 = 0.10;
+const CRUST_TAU: f32 = 0.14;
 /// Demi-largeur du fondu de validité d'une paire de plaques (unités de produit scalaire).
-const PAIR_DELTA: f32 = 0.012;
+const PAIR_DELTA: f32 = 0.08;
 /// Gain croûte → potentiel de terre (plaque continentale +, océanique −), sans unité.
 const CRUST_WEIGHT: f32 = 0.6;
 /// Conversion du potentiel de croûte (sans unité) en altitude (fraction de R) : le potentiel de terre est une
@@ -89,8 +94,17 @@ const CRUST_WEIGHT: f32 = 0.6;
 const LAND_SCALE: f32 = 0.035;
 /// Hauteur max des montagnes (saturation douce), fraction de R.
 const MOUNTAIN_MAX: f32 = 0.075;
-/// Hauteur des plaines intérieures.
-const PLAIN_HEIGHT: f32 = 0.012;
+/// Hypsométrie absolue (fractions de R), indépendante du niveau de la mer : plaine abyssale, plate-forme
+/// continentale, talus entre les deux (centré sur le percentile `CONTINENT_PERCENTILE` du potentiel).
+const ABYSS_LEVEL: f32 = -0.032;
+const CONTINENT_LEVEL: f32 = 0.004;
+const CONTINENT_PERCENTILE: f64 = 0.6;
+/// Largeur du talus (unités de potentiel = fractions de R).
+const SLOPE_WIDTH: f32 = 0.6 * LAND_SCALE;
+/// Pente résiduelle altitude / potentiel (plaines qui montent vers l'intérieur, bassins plus profonds au large).
+const PLAIN_SLOPE: f32 = 0.35;
+const ABYSS_HILLS: f32 = 0.004;
+const CANYON_DEPTH: f32 = 0.009;
 
 /// Paramètres du générateur (issus du `PlanetDescriptor`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -231,12 +245,22 @@ fn bell(t: f32) -> f32 {
 fn fbm(p: Vec3, seed: u32, octaves: u32) -> f32 {
     let (mut sum, mut amplitude, mut frequency, mut norm) = (0.0, 1.0, 1.0, 0.0);
     for octave in 0..octaves {
-        sum += amplitude * gradient_noise(p * frequency, seed.wrapping_add(octave * 0x9E37_79B9));
+        sum += amplitude
+            * gradient_noise(
+                p * frequency,
+                seed.wrapping_add(octave.wrapping_mul(0x9E37_79B9)),
+            );
         norm += amplitude;
         amplitude *= 0.5;
         frequency *= 2.03;
     }
     sum / norm
+}
+
+/// Minimum lissé polynomial (C¹, ≤ min) de rayon `k`.
+fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
+    let h = (k - (a - b).abs()).max(0.0) / k;
+    a.min(b) - h * h * k * 0.25
 }
 
 fn vector_noise(p: Vec3, seed: u32) -> Vec3 {
@@ -258,7 +282,10 @@ impl Skeleton {
         let mut tries = 0;
         while centers.len() < count {
             let c = rng.dir();
-            if centers.iter().all(|o| o.dot(c).clamp(-1.0, 1.0).acos() > min_angle) {
+            if centers
+                .iter()
+                .all(|o| o.dot(c).clamp(-1.0, 1.0).acos() > min_angle)
+            {
                 centers.push(c);
             }
             tries += 1;
@@ -284,7 +311,8 @@ impl Skeleton {
         let mut seeds_left = clusters;
         while covered < target && plates.iter().any(|p| !p.continental) {
             let free: Vec<usize> = (0..count).filter(|&k| !plates[k].continental).collect();
-            let grow = plates.iter().any(|p| p.continental) && (seeds_left == 0 || rng.next() < 0.5);
+            let grow =
+                plates.iter().any(|p| p.continental) && (seeds_left == 0 || rng.next() < 0.5);
             let pick = if grow {
                 // Plaque libre la plus proche d'un bloc existant.
                 *free
@@ -344,8 +372,8 @@ impl Skeleton {
                 let age = k as f32 / links as f32;
                 bumps.push(Bump {
                     center,
-                    radius: 0.045 * (1.0 - 0.45 * age) * (0.8 + 0.4 * bump_rng.next()),
-                    height: 0.07 * (1.0 - 0.6 * age) * (0.85 + 0.3 * bump_rng.next()),
+                    radius: 0.075 * (1.0 - 0.4 * age) * (0.8 + 0.4 * bump_rng.next()),
+                    height: 0.062 * (1.0 - 0.55 * age) * (0.85 + 0.3 * bump_rng.next()),
                 });
             }
         }
@@ -376,7 +404,8 @@ impl Skeleton {
     /// Domaine déformé : les frontières de plaques et les côtes ondulent.
     fn warp(&self, p: Vec3) -> Vec3 {
         let w = vector_noise(p * 1.3, self.seeds.warp) * 0.22
-            + vector_noise(p * 3.7, self.seeds.warp_fine) * 0.06;
+            + vector_noise(p * 3.7, self.seeds.warp_fine) * 0.09
+            + vector_noise(p * 8.3, self.seeds.warp_fine ^ 0x9E37_79B9) * 0.025;
         (p + w).normalize()
     }
 
@@ -430,20 +459,17 @@ impl Skeleton {
         for (k, plate) in self.plates.iter().enumerate() {
             dots[k] = plate.center.dot(q);
         }
-        // Quatre plaques les plus proches (ordre décroissant de produit scalaire).
-        let mut top = [usize::MAX; 4];
-        for k in 0..n {
-            let mut slot = k;
-            for entry in top.iter_mut() {
-                if *entry == usize::MAX || dots[slot] > dots[*entry] {
-                    std::mem::swap(entry, &mut slot);
-                    if slot == usize::MAX {
-                        break;
-                    }
-                }
+        // Plaque la plus proche et seconde valeur (pour les candidates des paires).
+        let (mut first, mut best, mut second) = (0, f32::MIN, f32::MIN);
+        for (k, &d) in dots.iter().enumerate().take(n) {
+            if d > best {
+                second = best;
+                best = d;
+                first = k;
+            } else if d > second {
+                second = d;
             }
         }
-        let first = top[0];
 
         // Croûte : mélange doux des plaques (continues partout).
         let (mut weight_sum, mut crust) = (0.0, 0.0);
@@ -469,18 +495,28 @@ impl Skeleton {
         let peaks = 0.3 + 0.7 * smoothstep(-0.5, 0.55, along);
         let height = self.mountain_height;
         let (mut mountain, mut sea, mut rift) = (0.0f32, 0.0f32, 0.0f32);
-        for x in 0..4 {
-            for y in x + 1..4 {
-                let (i, j) = (top[x], top[y]);
-                if i == usize::MAX || j == usize::MAX {
-                    continue;
+        // Validité d'une paire (i, j) : produit, sur les autres plaques k, de smoothstep(m_ij − d_k) où m_ij est
+        // un minimum lissé de d_i et d_j. Support compact : seules les plaques à moins de 2 δ de la seconde
+        // comptent (les autres donnent un facteur 1, et une paire hors de cette bande vaut 0) — champ C¹ partout,
+        // y compris aux jonctions triples et quand l'ensemble des plaques proches change.
+        let mut candidates = [0usize; MAX_PLATES];
+        let mut count = 0;
+        for (k, &d) in dots.iter().enumerate().take(n) {
+            if d > second - 2.0 * PAIR_DELTA {
+                candidates[count] = k;
+                count += 1;
+            }
+        }
+        for x in 0..count {
+            for y in x + 1..count {
+                let (i, j) = (candidates[x], candidates[y]);
+                let m = smooth_min(dots[i], dots[j], PAIR_DELTA);
+                let mut validity = 1.0;
+                for &k in &candidates[..count] {
+                    if k != i && k != j {
+                        validity *= smoothstep(-PAIR_DELTA, PAIR_DELTA, m - dots[k]);
+                    }
                 }
-                let third = top
-                    .iter()
-                    .filter(|&&k| k != i && k != j && k != usize::MAX)
-                    .map(|&k| dots[k])
-                    .fold(f32::MIN, f32::max);
-                let validity = smoothstep(-PAIR_DELTA, PAIR_DELTA, dots[i].min(dots[j]) - third);
                 if validity <= 0.0 {
                     continue;
                 }
@@ -496,11 +532,10 @@ impl Skeleton {
                         // Collision continentale : grande chaîne centrée, contreforts larges. Les sutures
                         // anciennes (frontières non convergentes) gardent une chaîne basse et ronde.
                         let strength = (0.3 * validity + 0.7 * converge) * (1.0 - diverge);
-                        mountain += strength
-                            * height
-                            * peaks
-                            * (bell(s / 0.14) + 0.35 * bell(s / 0.3));
-                        rift += diverge * bell(s / 0.05);
+                        mountain +=
+                            strength * height * peaks * (bell(s / 0.14) + 0.35 * bell(s / 0.3));
+                        rift +=
+                            diverge * (0.5 + 0.5 * smoothstep(-0.6, 0.6, along)) * bell(s / 0.1);
                     }
                     (true, false) | (false, true) => {
                         // Subduction sous un continent : chaîne côté continent, fosse côté océan.
@@ -508,16 +543,20 @@ impl Skeleton {
                         mountain += converge
                             * height
                             * peaks
-                            * (bell((s - side * 0.08) / 0.11) + 0.3 * bell((s - side * 0.11) / 0.24));
+                            * (bell((s - side * 0.08) / 0.11)
+                                + 0.3 * bell((s - side * 0.11) / 0.24));
                         sea -= converge * 0.02 * bell((s + side * 0.035) / 0.05);
                     }
                     (false, false) => {
                         // Subduction océanique : arc insulaire (archipel) sur la plaque chevauchante.
-                        let island = smoothstep(-0.25, 0.35, 0.7 * along + 0.6 * islands);
-                        mountain += converge * 0.075 * island * bell((s - 0.045) / 0.035);
+                        // Îles irrégulières : masque à deux échelles, largeur et décalage variables.
+                        let island = smoothstep(-0.2, 0.45, 0.6 * along + 0.7 * islands);
+                        let width = 0.05 * (0.75 + 0.5 * (0.5 + 0.5 * islands));
+                        let offset = 0.045 + 0.02 * meander;
+                        mountain += converge * 0.072 * island * bell((s - offset) / width);
                         sea -= converge * 0.02 * bell((s + 0.03) / 0.04);
-                        // Dorsale médio-océanique douce.
-                        sea += diverge * 0.012 * bell(s / 0.12);
+                        // Dorsale médio-océanique douce, vallée axiale arrondie.
+                        sea += diverge * (0.014 * bell(s / 0.13) - 0.005 * bell(s / 0.03));
                     }
                 }
             }
@@ -536,10 +575,20 @@ impl Skeleton {
                 + 1.0 * fbm(q * 1.15, self.seeds.continent, 4)
                 + 0.3 * fbm(q * 3.4, self.seeds.peninsula, 2)
                 + 0.35 * smoothstep(0.2, 0.9, crust))
-            - 0.03 * rift;
+            - 0.02 * rift;
         let latitude = p.y.clamp(-1.0, 1.0).asin().abs();
-        let moisture = 0.55 + 0.9 * fbm(q * 2.1, self.seeds.moisture, 2)
-            - 0.3 * bell((latitude - 0.45) / 0.3);
+        let moisture =
+            0.55 + 0.9 * fbm(q * 2.1, self.seeds.moisture, 2) - 0.3 * bell((latitude - 0.45) / 0.3);
+        // Fonds : collines abyssales arrondies et canyons (vallées gaussiennes, fond rond, jamais en V).
+        let abyss = fbm(q * 9.0, self.seeds.hills ^ 0x0A5B_C3D1, 2);
+        let channel_noise =
+            gradient_noise(q * 11.0 + meander * 0.3, self.seeds.meander ^ 0x7F4A_7C15);
+        let sparse = smoothstep(
+            0.05,
+            0.45,
+            gradient_noise(q * 3.0, self.seeds.meander ^ 0x3C6E_F372),
+        );
+        let canyon = sparse * (-(channel_noise / 0.11).powi(2)).exp();
         Raw {
             base,
             mountain,
@@ -547,6 +596,8 @@ impl Skeleton {
             boundary,
             plate: first as f32,
             moisture,
+            abyss,
+            canyon,
         }
     }
 }
@@ -562,17 +613,20 @@ struct Raw {
     boundary: f32,
     plate: f32,
     moisture: f32,
-}
-
-impl Raw {
-    fn land(&self) -> f32 {
-        self.base + self.mountain
-    }
+    /// Collines abyssales (bruit dans [−1, 1]).
+    abyss: f32,
+    /// Profil de canyon 0..1 (gaussienne).
+    canyon: f32,
 }
 
 fn nearest_plate(plates: &[Plate], dir: Vec3) -> usize {
     (0..plates.len())
-        .max_by(|&a, &b| plates[a].center.dot(dir).total_cmp(&plates[b].center.dot(dir)))
+        .max_by(|&a, &b| {
+            plates[a]
+                .center
+                .dot(dir)
+                .total_cmp(&plates[b].center.dot(dir))
+        })
         .unwrap_or(0)
 }
 
@@ -738,37 +792,68 @@ impl Terrain {
             mark = Instant::now();
         };
 
-        // Niveau de la mer : percentile pondéré par l'angle solide (texels intérieurs).
-        let mut weighted: Vec<(f32, f32)> = Vec::with_capacity(6 * (side - 2 * APRON as usize).pow(2));
+        // Poids d'angle solide des texels intérieurs (percentiles).
+        let mut weights = Vec::with_capacity(6 * (side - 2 * APRON as usize).pow(2));
         for face in 0..6 {
             for j in APRON..STRUCTURE_SIDE - APRON {
                 for i in APRON..STRUCTURE_SIDE - APRON {
                     let a = (structure_coord(i) * std::f64::consts::FRAC_PI_4).tan();
                     let b = (structure_coord(j) * std::f64::consts::FRAC_PI_4).tan();
                     let w = (1.0 + a * a) * (1.0 + b * b) / (1.0 + a * a + b * b).powf(1.5);
-                    weighted.push((raw[structure_index(face, i, j)].land(), w as f32));
+                    weights.push((structure_index(face, i, j), w));
                 }
             }
         }
-        weighted.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
-        let total: f64 = weighted.iter().map(|w| f64::from(w.1)).sum();
-        let target = total * f64::from(params.water_fraction.clamp(0.0, 1.0));
-        let mut acc = 0.0;
-        let mut sea_threshold = weighted.last().map_or(0.0, |w| w.0);
-        for &(value, w) in &weighted {
-            acc += f64::from(w);
-            if acc >= target {
-                sea_threshold = value;
-                break;
+        let percentile = |values: &dyn Fn(usize) -> f32, fraction: f64| -> (f32, f64) {
+            let mut sorted: Vec<(f32, f64)> =
+                weights.iter().map(|&(k, w)| (values(k), w)).collect();
+            sorted.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+            let total: f64 = sorted.iter().map(|w| w.1).sum();
+            let target = total * fraction.clamp(0.0, 1.0);
+            let mut acc = 0.0;
+            for &(value, w) in &sorted {
+                if acc + w > target {
+                    return (value, acc / total);
+                }
+                acc += w;
             }
-        }
-        let land_fraction = (1.0 - acc / total) as f32;
+            (sorted.last().map_or(0.0, |w| w.0), 1.0)
+        };
+
+        // Altitude absolue : hypsométrie (abysses → talus → plate-forme) + reliefs tectoniques + fonds sculptés.
+        let (pivot, _) = percentile(&|k| raw[k].base, CONTINENT_PERCENTILE);
+        let mut elevation = vec![0.0f32; texels];
+        let mut oceanic = vec![0.0f32; texels];
+        parallel_fill(&mut oceanic, |k| {
+            1.0 - smooth01((raw[k].base - pivot) / SLOPE_WIDTH + 0.5)
+        });
+        parallel_fill(&mut elevation, |k| {
+            let r = raw[k];
+            let ocean = oceanic[k];
+            let slope_zone = 4.0 * ocean * (1.0 - ocean);
+            ABYSS_LEVEL
+                + (CONTINENT_LEVEL - ABYSS_LEVEL) * (1.0 - ocean)
+                + PLAIN_SLOPE * (r.base - pivot) * (1.0 - 0.5 * ocean)
+                + r.mountain
+                + ocean * (r.sea + ABYSS_HILLS * r.abyss)
+                - CANYON_DEPTH * slope_zone * r.canyon
+        });
+
+        // Niveau de la mer : percentile `water_fraction` de l'altitude (0 : planète sèche, 1 : planète océan).
+        let water = f64::from(params.water_fraction.clamp(0.0, 1.0));
+        let sea_threshold = if water <= 0.0 {
+            elevation.iter().copied().fold(f32::MAX, f32::min) - 1e-6
+        } else if water >= 1.0 {
+            elevation.iter().copied().fold(f32::MIN, f32::max) + 1e-6
+        } else {
+            percentile(&|k| elevation[k], water).0
+        };
         lap(1);
 
         // Distance signée à la côte : segments du trait de côte (marching squares), puis distance exacte.
-        let field: Vec<f32> = raw.iter().map(|r| r.land() - sea_threshold).collect();
+        let field: Vec<f32> = elevation.iter().map(|e| e - sea_threshold).collect();
         let segments = coast_segments(&field, &dirs);
-        let distance = coast_distance(&segments, &dirs);
+        let distance = smooth_medial_axis(&coast_distance(&segments, &dirs), &dirs);
         lap(2);
 
         let mut grid = vec![0.0f32; texels * CHANNELS];
@@ -777,35 +862,39 @@ impl Terrain {
             let mut chunks = chunks;
             parallel_fill_slices(&mut chunks, |k, out| {
                 let r = raw[k];
-                let coast = distance[k].min(COAST_DISTANCE_MAX).copysign(field[k]);
-                // Relief au-dessus de la mer : montagnes au-delà de ce qu'il fallait pour émerger + plaines.
-                let emerge = (sea_threshold - r.base).max(0.0);
-                let mountain = (r.mountain - emerge).max(0.0);
-                let plains = PLAIN_HEIGHT * smoothstep(0.0, 0.6 * LAND_SCALE, r.base - sea_threshold);
-                let depth = (0.012 + 0.03 * smoothstep(0.0, 0.6 * LAND_SCALE, sea_threshold - r.base)
-                    - r.sea)
-                    .clamp(0.004, 0.05);
-                let moisture = (r.moisture + 0.25 * (1.0 - smoothstep(0.0, 0.05, coast)))
-                    .clamp(0.0, 1.0);
+                let e = field[k];
+                let coast = if e > 0.0 {
+                    distance[k].min(COAST_DISTANCE_MAX)
+                } else {
+                    -distance[k].min(COAST_DISTANCE_MAX)
+                };
+                let uplift = smoothstep(0.004, 0.04, r.mountain);
+                // Anciens fonds émergés plus secs (plaines blondes), sauf reliefs volcaniques.
+                let moisture = (r.moisture + 0.25 * (1.0 - smoothstep(0.0, 0.05, coast))
+                    - 0.4 * oceanic[k] * (1.0 - uplift) * smoothstep(0.0, 0.01, e))
+                .clamp(0.0, 1.0);
                 out[channel::COAST] = coast;
-                out[channel::RELIEF] = mountain + plains;
-                out[channel::DEPTH] = depth;
-                out[channel::UPLIFT] = smoothstep(0.004, 0.04, mountain);
+                out[channel::ELEVATION] = e;
+                out[channel::OCEANIC] = oceanic[k];
+                out[channel::UPLIFT] = uplift;
                 out[channel::MOISTURE] = moisture;
                 out[channel::BOUNDARY] = r.boundary;
                 out[channel::PLATE] = r.plate;
                 out[channel::RIVER] = COAST_DISTANCE_MAX;
             });
         }
+        let land_fraction = {
+            let total: f64 = weights.iter().map(|w| w.1).sum();
+            let land: f64 = weights
+                .iter()
+                .filter(|w| field[w.0] > 0.0)
+                .map(|w| w.1)
+                .sum();
+            (land / total) as f32
+        };
         lap(3);
-        let max_relief = grid
-            .chunks(CHANNELS)
-            .map(|t| t[channel::RELIEF])
-            .fold(0.0, f32::max);
-        let max_depth = grid
-            .chunks(CHANNELS)
-            .map(|t| t[channel::DEPTH])
-            .fold(0.0, f32::max);
+        let max_relief = field.iter().copied().fold(0.0, f32::max);
+        let max_depth = field.iter().map(|e| -e).fold(0.0, f32::max);
         Self {
             params,
             hill_seed: skeleton.seeds.hills,
@@ -859,8 +948,15 @@ impl Terrain {
     /// Altitude en fraction de R (fond marin compris), miroir CPU f32 de `terrain_height` WGSL.
     pub fn height_frac(&self, dir: Vec3) -> f32 {
         let (face, u, v) = dir_to_face_uv_f32(dir);
-        let [coast, relief, depth] = self.sample::<3>(face, u, v);
-        shape_height(coast, relief, depth, hill_noise(dir, self.hill_seed))
+        let [coast, elevation, _, uplift] = self.sample::<4>(face, u, v);
+        let relief =
+            elevation.max(0.0) * (1.0 + LUMP_AMOUNT * uplift * lump_noise(dir, self.hill_seed));
+        shape_height(
+            coast,
+            relief,
+            (-elevation).max(0.0),
+            hill_noise(dir, self.hill_seed),
+        )
     }
 
     /// Champs exposés en un point.
@@ -887,7 +983,7 @@ impl Terrain {
 
     /// Altitude maximale possible (fraction de R).
     pub fn max_height_frac(&self) -> f32 {
-        BEACH_HEIGHT + STEP_HEIGHT + self.stats.max_relief + HILL_HEIGHT
+        BEACH_HEIGHT + STEP_HEIGHT + self.stats.max_relief * (1.0 + LUMP_AMOUNT) + HILL_HEIGHT
     }
 }
 
@@ -907,18 +1003,80 @@ pub struct SurfaceFields {
 /// Collines basse fréquence (fraction de R), miroir de `hill_noise` WGSL.
 pub fn hill_noise(dir: Vec3, seed: u32) -> f32 {
     let n = gradient_noise(dir * HILL_FREQUENCY, seed)
-        + 0.35 * gradient_noise(dir * (HILL_FREQUENCY * 2.0), seed ^ 0x5BD1_E995);
-    HILL_HEIGHT * smooth01(0.35 + 1.3 * n)
+        + 0.2 * gradient_noise(dir * (HILL_FREQUENCY * 2.0), seed ^ 0x5BD1_E995);
+    HILL_HEIGHT * smooth01(0.15 + 1.2 * n)
 }
 
-/// Profil final (fraction de R) : plage en palier, effacement du relief au rivage, plateau continental.
+/// B-spline cubique d'un champ scalaire de la grille de structure (même noyau que [`Terrain::sample`]).
+fn sample_scalar(values: &[f32], face: u32, u: f32, v: f32) -> f32 {
+    let half = STRUCTURE_CELLS as f32 * 0.5;
+    let x = (u + 1.0) * half + APRON as f32;
+    let y = (v + 1.0) * half + APRON as f32;
+    let (xi, yi) = (x.floor(), y.floor());
+    let wx = bspline_weights(x - xi);
+    let wy = bspline_weights(y - yi);
+    let last = STRUCTURE_SIDE as i32 - 1;
+    let mut acc = 0.0;
+    for (dj, wyj) in wy.iter().enumerate() {
+        let j = (yi as i32 - 1 + dj as i32).clamp(0, last) as u32;
+        for (di, wxi) in wx.iter().enumerate() {
+            let i = (xi as i32 - 1 + di as i32).clamp(0, last) as u32;
+            acc += wyj * wxi * values[structure_index(face as usize, i, j)];
+        }
+    }
+    acc
+}
+
+/// Adoucit les arêtes de l'axe médian de la distance à la côte (points équidistants de deux rivages : fonds de
+/// baies, isthmes) qui marqueraient le relief d'un pli. Flou 3 × 3 en directions (base des axes de la face
+/// canonique, noyau invariant par quart de tour : identique de part et d'autre des arêtes du cube), puis retour
+/// progressif à la distance exacte près du rivage (trait de côte inchangé).
+fn smooth_medial_axis(distance: &[f32], dirs: &[Vec3]) -> Vec<f32> {
+    let step = 2.5 * std::f32::consts::FRAC_PI_2 / STRUCTURE_CELLS as f32;
+    let mut out = vec![0.0f32; distance.len()];
+    parallel_fill(&mut out, |k| {
+        let exact = distance[k];
+        let keep = 1.0 - smoothstep(0.004, 0.014, exact);
+        if keep >= 1.0 {
+            return exact;
+        }
+        let d = dirs[k];
+        let (face, _, _) = dir_to_face_uv_f32(d);
+        let [_, s, t] = FACE_AXES[face as usize];
+        let (s, t) = (
+            (s - d * d.dot(s)).normalize(),
+            (t - d * d.dot(t)).normalize(),
+        );
+        let mut acc = 0.0;
+        for (a, wa) in [(-1.0f32, 1.0f32), (0.0, 2.0), (1.0, 1.0)] {
+            for (b, wb) in [(-1.0f32, 1.0f32), (0.0, 2.0), (1.0, 1.0)] {
+                let q = (d + (s * a + t * b) * step).normalize();
+                let (f, u, v) = dir_to_face_uv_f32(q);
+                acc += wa * wb * sample_scalar(distance, f, u, v);
+            }
+        }
+        let blurred = acc / 16.0;
+        exact * keep + blurred * (1.0 - keep)
+    });
+    out
+}
+
+/// Bosses des montagnes dans [−1, 1] (deux octaves arrondies), miroir de `lump_noise` WGSL.
+pub fn lump_noise(dir: Vec3, seed: u32) -> f32 {
+    let n = gradient_noise(dir * LUMP_FREQUENCY, seed ^ 0x1B87_3593)
+        + 0.25 * gradient_noise(dir * (LUMP_FREQUENCY * 2.1), seed ^ 0xCC9E_2D51);
+    (n * 1.2).clamp(-1.0, 1.0)
+}
+
+/// Profil final (fraction de R) : rampe de plage douce, effacement du relief au rivage, plateau continental.
 /// Miroir de `shape_height` WGSL.
 pub fn shape_height(coast: f32, relief: f32, depth: f32, hills: f32) -> f32 {
     if coast >= 0.0 {
-        let beach = BEACH_HEIGHT * smooth01(coast / BEACH_WIDTH);
-        let step = STEP_HEIGHT * smooth01((coast - BEACH_WIDTH) / STEP_WIDTH);
-        let fade = smooth01((coast - BEACH_WIDTH) / RELIEF_FADE);
-        beach + step + fade * (relief + hills)
+        // Une seule rampe douce (plage → arrière-pays) : pas de terrasse, donc pas d'effet de courbe de niveau.
+        let t = (coast / (BEACH_WIDTH + STEP_WIDTH)).clamp(0.0, 1.0);
+        let shore = (BEACH_HEIGHT + STEP_HEIGHT) * t * t * (3.0 - 2.0 * t);
+        let fade = smooth01((coast - 0.5 * BEACH_WIDTH) / RELIEF_FADE);
+        shore + fade * (relief + hills)
     } else {
         let c = -coast;
         let shelf = SHELF_DEPTH * smooth01(c / SHELF_RAMP);
@@ -999,7 +1157,9 @@ fn coast_distance(segments: &[Segment], dirs: &[Vec3]) -> Vec<f32> {
     // Angle minimal d'un texel (projection quasi équivalente : ≥ 0,7 × l'angle au centre de face).
     let texel_angle = 0.55 * std::f32::consts::FRAC_PI_2 / STRUCTURE_CELLS as f32;
     let window = (COAST_DISTANCE_MAX / texel_angle).ceil() as i32 + 2;
-    let mut faces: Vec<Vec<f32>> = (0..6).map(|_| vec![COAST_DISTANCE_MAX; side * side]).collect();
+    let mut faces: Vec<Vec<f32>> = (0..6)
+        .map(|_| vec![COAST_DISTANCE_MAX; side * side])
+        .collect();
     std::thread::scope(|scope| {
         for (face, out) in faces.iter_mut().enumerate() {
             scope.spawn(move || {
@@ -1054,26 +1214,37 @@ mod tests {
         assert_ne!(terrain(4).grid, a.grid);
     }
 
+    /// Part d'eau mesurée sur la forme finale (altitude < 0 sur des directions uniformes) = paramètre ± 2 %, sur
+    /// toute la plage 0–1 (0 : planète sèche, 1 : planète océan).
     #[test]
     fn water_fraction_is_respected() {
-        let t = terrain(1);
-        assert!((t.stats.land_fraction - 0.3).abs() < 0.01, "{:?}", t.stats);
-        // Mesure indépendante sur la forme finale.
-        let mut state = 9u64;
-        let mut land = 0;
-        let n = 20_000;
-        for _ in 0..n {
-            let mut next = || tess_core::pcg32(&mut state) as f32 / u32::MAX as f32 * 2.0 - 1.0;
-            let d = Vec3::new(next(), next(), next());
-            if d.length_squared() < 1e-3 {
-                continue;
-            }
-            if t.height_frac(d.normalize()) > 0.0 {
-                land += 1;
-            }
+        for water in [0.0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.0] {
+            let t = Terrain::generate(TerrainParams {
+                seed: 1,
+                water_fraction: water,
+                ..TerrainParams::default()
+            });
+            assert!(
+                (1.0 - t.stats.land_fraction - water).abs() < 0.01,
+                "{:?}",
+                t.stats
+            );
+            let n = 20_000;
+            let wet = (0..n)
+                .filter(|&k| {
+                    let z = 1.0 - 2.0 * (k as f32 + 0.5) / n as f32;
+                    let r = (1.0 - z * z).sqrt();
+                    let phi = 2.399_963 * k as f32;
+                    t.height_frac(Vec3::new(r * phi.cos(), z, r * phi.sin())) < 0.0
+                })
+                .count();
+            let measured = wet as f32 / n as f32;
+            println!("eau demandée {water} : mesurée {measured}");
+            assert!(
+                (measured - water).abs() <= 0.02,
+                "eau {water} : mesurée {measured}"
+            );
         }
-        let measured = land as f32 / n as f32;
-        assert!((measured - 0.3).abs() < 0.04, "terres {measured}");
     }
 
     #[test]
@@ -1082,7 +1253,7 @@ mod tests {
             let t = terrain(seed);
             println!("seed {seed}: {:?}", t.stats);
             assert!(t.stats.max_relief <= 0.085);
-            assert!(t.max_height_frac() < 0.1 && t.min_height_frac() > -0.06);
+            assert!(t.max_height_frac() < 0.11 && t.min_height_frac() > -0.08);
         }
     }
 

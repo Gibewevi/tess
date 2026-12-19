@@ -1,4 +1,5 @@
-//! Sous-panneau egui de la planète (T1.1) : seed, rayon, relief, LOD, gel de la sélection, statistiques.
+//! Sous-panneau egui de la planète (T1.1, T1.2) : seed, rayon, relief (mer, montagnes, exagération), LOD, gel de
+//! la sélection, statistiques de sélection et de génération.
 use std::sync::{Arc, Mutex, OnceLock};
 use tess_planet::{PlanetControls, SharedPlanetControls};
 
@@ -15,8 +16,10 @@ pub fn draw(ui: &mut egui::Ui) {
     let Ok(mut controls) = shared.lock() else {
         return;
     };
-    let PlanetControls { settings, stats } = &mut *controls;
-    egui::CollapsingHeader::new("Planète (T1.1)")
+    let PlanetControls {
+        settings, stats, ..
+    } = &mut *controls;
+    egui::CollapsingHeader::new("Planète (T1.2)")
         .default_open(true)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -31,12 +34,21 @@ pub fn draw(ui: &mut egui::Ui) {
             );
             ui.add(
                 egui::Slider::new(&mut settings.relief_exaggeration, 0.0..=3.0)
-                    .text("exagération relief (×0,03 R)"),
+                    .text("exagération relief"),
             );
+            ui.add(egui::Slider::new(&mut settings.water_fraction, 0.0..=1.0).text("part d'eau"));
+            ui.add(egui::Slider::new(&mut settings.mountain_amount, 0.0..=1.0).text("montagnes"));
+            ui.checkbox(&mut settings.flat_ocean, "Mer plate (avant l'océan A5)");
+            if let Some(generation) = &stats.generation {
+                ui.monospace(format!(
+                    "génération CPU {:>6.0} ms  terres {:.1} %",
+                    generation.cpu_ms,
+                    generation.land_fraction * 100.0
+                ));
+            }
             ui.add(egui::Slider::new(&mut settings.max_level, 0..=18).text("LOD max"));
             ui.add(egui::Slider::new(&mut settings.lod_factor, 2.5..=12.0).text("facteur LOD"));
             ui.checkbox(&mut settings.freeze_lod, "Figer la sélection LOD");
-            ui.checkbox(&mut settings.preview_shading, "Aperçu Lambert (vue Final)");
             ui.monospace(format!(
                 "altitude caméra {:>10.1} km",
                 stats.camera_altitude_m / 1_000.0

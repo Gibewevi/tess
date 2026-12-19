@@ -18,4 +18,5 @@ tess-world = { workspace = true }
 wgpu = { workspace = true }
 
 [dev-dependencies]
+pollster = { workspace = true }
 naga = { workspace = true }

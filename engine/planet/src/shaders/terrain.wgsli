@@ -1,7 +1,16 @@
 // planet.gbuffer : tuiles 65×65 en dessin indirect, morphing CDLOD par sommet → G-buffer.
+// Altitude : cubemap R32F (generate.wgsli), interpolation bilinéaire ; normales par pixel (différences finies de
+// la cubemap) ; albédo : palette ArtParams par biome, altitude, pente, latitude et distance à la côte.
 // Composé après frame.wgsl + common.wgsl.
 
 @group(1) @binding(1) var<storage, read> tiles: array<vec4<u32>>;
+@group(1) @binding(2) var height_tex: texture_2d_array<f32>;
+@group(1) @binding(3) var fields_tex: texture_2d_array<f32>;
+@group(1) @binding(4) var fields_sampler: sampler;
+
+// Miroir de terrain.rs (profil côtier) pour la coloration.
+const BEACH_WIDTH: f32 = 0.014;
+const STEP_WIDTH: f32 = 0.014;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -10,13 +19,33 @@ struct VsOut {
     @location(2) grid: vec2<f32>,
     @location(3) @interpolate(flat) level: u32,
     @location(4) morph: f32,
-    @location(5) normal: vec3<f32>,
 };
 
-// Normale monde à partir du gradient analytique (xyz = ∇h par unité de direction, w = h).
-fn surface_normal(dir: vec3<f32>, hd: vec4<f32>) -> vec3<f32> {
-    let tangential = hd.xyz - dir * dot(dir, hd.xyz);
-    return normalize(dir - tangential / (planet.radius_m + hd.w));
+// Altitude brute (m) bilinéaire en coordonnées de texel d'une face.
+fn texel_height(face: u32, x: f32, y: f32) -> f32 {
+    let xi = clamp(floor(x), 0.0, f32(HEIGHT_CELLS - 1u));
+    let yi = clamp(floor(y), 0.0, f32(HEIGHT_CELLS - 1u));
+    let fx = x - xi;
+    let fy = y - yi;
+    let i = u32(xi);
+    let j = u32(yi);
+    let h00 = textureLoad(height_tex, vec2<u32>(i, j), face, 0).r;
+    let h10 = textureLoad(height_tex, vec2<u32>(i + 1u, j), face, 0).r;
+    let h01 = textureLoad(height_tex, vec2<u32>(i, j + 1u), face, 0).r;
+    let h11 = textureLoad(height_tex, vec2<u32>(i + 1u, j + 1u), face, 0).r;
+    return (h00 * (1.0 - fx) + h10 * fx) * (1.0 - fy) + (h01 * (1.0 - fx) + h11 * fx) * fy;
+}
+
+fn texel_coord(uv: vec2<f32>) -> vec2<f32> {
+    return (uv + 1.0) * (0.5 * f32(HEIGHT_CELLS));
+}
+
+// Altitude affichée d'une direction : fonction de la seule direction (face canonique), donc identique bit à bit
+// pour les sommets partagés entre tuiles et entre faces.
+fn surface_height(dir: vec3<f32>) -> f32 {
+    let p = dir_to_face_uv(dir);
+    let t = texel_coord(p.uv);
+    return displayed_height(texel_height(p.face, t.x, t.y));
 }
 
 // Position relative à une caméra (f64 découpé hi + lo) d'un point `dir·(R + h)`. Ne dépend que de (dir, h,
@@ -52,10 +81,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let camera_high = frame.camera_pos_high.xyz;
     let camera_low = frame.camera_pos_low.xyz;
 
-    let hd = height_d(dir);
-    var h = hd.w;
+    var h = surface_height(dir);
     var position = relative_position(dir, h, camera_high, camera_low);
-    var normal = surface_normal(dir, hd);
     var out_dir = dir;
 
     // Morphing CDLOD : distance du sommet fin réel à la caméra de sélection (figée si la sélection est figée).
@@ -72,19 +99,16 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         let da = tile_dir(tile, select(i, i - 1u, odd_i), select(j, j - 1u, odd_j));
         let db = tile_dir(tile, select(i, i + 1u, odd_i), select(j, j + 1u, odd_j));
         let target_dir = select(db, da, dir_less(da, db));
-        let target_hd = height_d(target_dir);
-        let target_position = relative_position(target_dir, target_hd.w, camera_high, camera_low);
-        let target_normal = surface_normal(target_dir, target_hd);
+        let target_h = surface_height(target_dir);
+        let target_position = relative_position(target_dir, target_h, camera_high, camera_low);
         if morph >= 1.0 {
             position = target_position;
-            normal = target_normal;
             out_dir = target_dir;
-            h = target_hd.w;
+            h = target_h;
         } else {
             position = mix(position, target_position, morph);
-            normal = normalize(mix(normal, target_normal, morph));
             out_dir = normalize(mix(dir, target_dir, morph));
-            h = mix(h, target_hd.w, morph);
+            h = mix(h, target_h, morph);
         }
     }
 
@@ -95,7 +119,6 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     out.grid = vec2<f32>(f32(i), f32(j));
     out.level = level;
     out.morph = morph;
-    out.normal = normal;
     return out;
 }
 
@@ -106,16 +129,73 @@ struct GBufferOut {
     @location(3) debug: vec4<f32>,
 };
 
-// Couleur provisoire par altitude (la palette stylisée est T1.2).
-fn placeholder_albedo(h: f32, slope: f32) -> vec3<f32> {
-    let t = h / planet.amplitude_m;
-    if h < 0.0 {
-        return mix(vec3<f32>(0.01, 0.06, 0.18), vec3<f32>(0.02, 0.25, 0.35), clamp(1.0 + 3.0 * t, 0.0, 1.0));
-    }
-    var c = mix(vec3<f32>(0.12, 0.32, 0.06), vec3<f32>(0.35, 0.30, 0.12), smoothstep(0.0, 0.25, t));
-    c = mix(c, vec3<f32>(0.30, 0.27, 0.25), smoothstep(0.2, 0.4, t));
-    c = mix(c, vec3<f32>(0.85, 0.87, 0.9), smoothstep(0.4, 0.55, t));
-    return mix(c, vec3<f32>(0.25, 0.23, 0.22), smoothstep(0.35, 0.7, slope));
+// Point de la surface affichée relatif à `origin`·R (texel (x, y) d'une face).
+fn surface_offset(face: u32, x: f32, y: f32, origin: vec3<f32>) -> vec3<f32> {
+    let scale = 2.0 / f32(HEIGHT_CELLS);
+    let dir = face_uv_to_dir(face, x * scale - 1.0, y * scale - 1.0);
+    let h = displayed_height(texel_height(face, x, y));
+    return (dir - origin) * planet.radius_m + dir * h;
+}
+
+// Normale de la surface affichée par différences finies centrées (un texel), décentrées aux arêtes de face.
+fn surface_normal(face: u32, t: vec2<f32>, d: vec3<f32>) -> vec3<f32> {
+    let edge = f32(HEIGHT_CELLS);
+    let xm = max(t.x - 1.0, 0.0);
+    let xp = min(t.x + 1.0, edge);
+    let ym = max(t.y - 1.0, 0.0);
+    let yp = min(t.y + 1.0, edge);
+    let du = surface_offset(face, xp, t.y, d) - surface_offset(face, xm, t.y, d);
+    let dv = surface_offset(face, t.x, yp, d) - surface_offset(face, t.x, ym, d);
+    let n = normalize(cross(du, dv));
+    return select(n, -n, dot(n, d) < 0.0);
+}
+
+fn palette(index: u32) -> vec3<f32> {
+    return planet.palette[index].rgb;
+}
+
+fn saturate(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+
+// Albédo des terres : humidité (biome), masque de montagne (roche, neige), pente, latitude, côte. Indépendant de
+// l'altitude absolue (le niveau de la mer est un paramètre : 0 % d'eau montre les anciens fonds).
+fn land_albedo(d: vec3<f32>, a: f32, slope: f32, coast: f32, uplift: f32, moisture: f32) -> vec3<f32> {
+    let sand = palette(2u);
+    let lowland = palette(3u);
+    let highland = palette(4u);
+    let rock = palette(5u);
+    let snow = palette(6u);
+    // Prairie veloutée : vert de la palette un peu désaturé et refroidi (jamais kaki).
+    let grass = mix(lowland, vec3<f32>(dot(lowland, vec3<f32>(0.3, 0.6, 0.1))), 0.18) + vec3<f32>(-0.035, 0.01, 0.05);
+    let dry = mix(grass, sand, 0.35);
+    var c = mix(dry, grass, smoothstep(0.15, 0.55, moisture));
+    // Contreforts : vert plus profond.
+    c = mix(c, mix(grass, highland, 0.6), 0.6 * smoothstep(0.15, 0.5, uplift));
+    // Montagnes : lavande rosée sur les reliefs et les pentes fortes, sommets blancs.
+    let rocky = smoothstep(0.35, 0.8, uplift) * (0.55 + 0.45 * smoothstep(0.05, 0.3, slope))
+        + 0.5 * smoothstep(0.35, 0.65, slope);
+    c = mix(c, rock, saturate(rocky));
+    let latitude = abs(asin(clamp(d.y, -1.0, 1.0)));
+    let peak = smoothstep(0.9, 1.0, uplift) * smoothstep(0.05, 0.075, a);
+    let polar = smoothstep(1.33, 1.5, latitude);
+    c = mix(c, snow, saturate(peak + polar) * (1.0 - 0.5 * smoothstep(0.4, 0.7, slope)));
+    // Rivage : halo clair doux (sable pâle → prairie), sans liseré.
+    let shore = 1.0 - smoothstep(0.0, BEACH_WIDTH + STEP_WIDTH, coast);
+    c = mix(c, mix(sand, vec3<f32>(1.0), 0.35), 0.75 * shore * shore);
+    // Micro-variation de teinte très basse fréquence (jamais de bruit fin visible).
+    let tint = gradient_noise(d * 23.0, planet.hill_seed ^ 0x27D4EB2Fu);
+    return c * (1.0 + 0.05 * tint);
+}
+
+// Eau : dégradé continu turquoise clair → bleu profond selon la distance à la côte et la profondeur, halo clair
+// au rivage. Aucune bande.
+fn water_albedo(depth: f32, coast: f32) -> vec3<f32> {
+    let off = saturate(-coast / 0.05);
+    let t = saturate(0.55 * off * off * (3.0 - 2.0 * off) + 0.45 * smoothstep(0.0, 0.035, depth));
+    var c = mix(palette(1u), palette(0u), t);
+    let rim = exp(-max(-coast, 0.0) / 0.006);
+    return mix(c, mix(palette(1u), vec3<f32>(1.0), 0.55), 0.55 * rim);
 }
 
 @fragment
@@ -124,15 +204,26 @@ fn fs_main(in: VsOut) -> GBufferOut {
     let edge_distance = min(min(in.grid.x, 64.0 - in.grid.x), min(in.grid.y, 64.0 - in.grid.y));
     let edge = 1.0 - clamp(edge_distance / max(fwidth(edge_distance) * 1.5, 1e-6), 0.0, 1.0);
 
-    // Normale par sommet (gradient analytique du relief, morphée comme la géométrie : pas de popping).
     let d = normalize(in.dir);
-    let n = normalize(in.normal);
-    let h0 = in.altitude;
-    let slope = 1.0 - dot(n, d);
+    let p = dir_to_face_uv(d);
+    let t = texel_coord(p.uv);
+    let h_raw = texel_height(p.face, t.x, t.y);
+    let fields_coord = ((p.uv + 1.0) * (0.5 * f32(FIELDS_CELLS)) + 0.5) / f32(FIELDS_CELLS + 1u);
+    let fields = textureSampleLevel(fields_tex, fields_sampler, fields_coord, p.face, 0.0);
+    let a = h_raw / planet.height_scale_m;
+    let water = planet.flat_ocean != 0u && h_raw < 0.0;
 
-    let water = h0 < 0.0;
+    var n = d;
+    var albedo: vec3<f32>;
+    if water {
+        albedo = water_albedo(-a, fields.x);
+    } else {
+        n = surface_normal(p.face, t, d);
+        albedo = land_albedo(d, a, 1.0 - dot(n, d), fields.x, fields.z, fields.w);
+    }
+
     var out: GBufferOut;
-    out.albedo = vec4<f32>(placeholder_albedo(h0, slope * 20.0), 1.0);
+    out.albedo = vec4<f32>(albedo, 1.0);
     out.normal = vec4<f32>(n, select(0.9, 0.2, water));
     out.material = vec4<f32>(select(1.0, 2.0, water) / 255.0, select(0.0, 1.0, water), 0.0, 0.0);
     out.debug = vec4<f32>(in.altitude, f32(in.level), in.morph, edge);

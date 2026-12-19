@@ -1,12 +1,15 @@
-//! Planète : cube-sphère à aire quasi égale, quadtree CDLOD sur GPU, relief provisoire (T1.1).
+//! Planète miniature : cube-sphère à aire quasi égale, quadtree CDLOD sur GPU, relief en couches (T1.2).
 //!
 //! - [`cube`] : projection cube → sphère (« tangent adjusted »), faces dans l'ordre des cubemaps wgpu.
-//! - [`noise`] : relief provisoire (fBm de bruit de gradient), miroir CPU du WGSL.
-//! - [`lod`] : sélection CDLOD + culling frustum/horizon, miroir CPU du compute GPU (tests, mesures).
-//! - [`PlanetFeature`] : `RenderFeature` des passes `planet.lod_select`, `planet.gbuffer`, `planet.debug_view`.
+//! - [`terrain`] : générateur ADR-005 §1 bis (plaques, chaînes, côtes, détail), miroir CPU de la génération GPU.
+//! - [`noise`] : bruit de gradient 3D, miroir CPU du WGSL.
+//! - [`lod`] / [`bounds`] : sélection CDLOD + culling frustum/horizon, bornes d'altitude par tuile (miroir CPU).
+//! - [`PlanetFeature`] : `RenderFeature` des passes `planet.generate`, `planet.lod_select`, `planet.gbuffer`,
+//!   `planet.debug_view`.
 pub mod bounds;
 pub mod cube;
 mod feature;
+pub mod gpu_terrain;
 pub mod lod;
 pub mod noise;
 pub mod terrain;
@@ -22,21 +25,28 @@ use tess_world::{PlanetSurfaceProvider, TileHandle, TileKey};
 pub const DEFAULT_RADIUS_KM: f64 = 100.0;
 
 /// Version du générateur : incrémentée à chaque changement qui modifie le relief produit.
-pub const GENERATOR_VERSION: u32 = 1;
+pub const GENERATOR_VERSION: u32 = 2;
 
 /// Réglages de la planète édités par le viewer (sous-panneau `panels/planet.rs`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanetSettings {
     pub seed: u64,
     pub radius_km: f64,
-    /// Exagération artistique du relief (`ArtParams::relief_exaggeration`) ; amplitude = 0,03 R × exagération.
+    /// Exagération artistique du relief (`ArtParams::relief_exaggeration`) : altitude = fraction de R × R ×
+    /// exagération.
     pub relief_exaggeration: f32,
+    /// Fraction de la surface sous la mer (`PlanetDescriptor::water_fraction`).
+    pub water_fraction: f32,
+    /// Quantité de montagnes 0..1 (`PlanetDescriptor::mountain_amount`).
+    pub mountain_amount: f32,
+    /// Palette linéaire (`ArtParams::palette`) : eau profonde, côtière, sable, plaine, hautes terres, roche, neige.
+    pub palette: [[f32; 3]; 7],
+    /// Mer rendue plate au niveau 0 (en attendant l'océan A5) ; sinon les fonds marins sont dessinés.
+    pub flat_ocean: bool,
     pub max_level: u32,
     pub lod_factor: f32,
     /// Fige la sélection LOD (et la caméra de morphing) pour l'inspecter en se déplaçant.
     pub freeze_lod: bool,
-    /// Aperçu Lambert provisoire en vue Final tant que `lighting.deferred` (T1.3) n'existe pas.
-    pub preview_shading: bool,
 }
 
 impl Default for PlanetSettings {
@@ -45,10 +55,13 @@ impl Default for PlanetSettings {
             seed: 1,
             radius_km: DEFAULT_RADIUS_KM,
             relief_exaggeration: 1.0,
+            water_fraction: 0.7,
+            mountain_amount: 0.2,
+            palette: palette_of(&tess_world::ArtParams::default().palette),
+            flat_ocean: true,
             max_level: lod::LodParams::default().max_level,
             lod_factor: lod::LodParams::default().lod_factor as f32,
             freeze_lod: false,
-            preview_shading: true,
         }
     }
 }
@@ -60,25 +73,49 @@ impl PlanetSettings {
             seed: descriptor.seed,
             radius_km: descriptor.radius_km,
             relief_exaggeration: descriptor.art.relief_exaggeration,
+            water_fraction: descriptor.water_fraction,
+            mountain_amount: descriptor.mountain_amount,
+            palette: palette_of(&descriptor.art.palette),
             ..Self::default()
         }
     }
 
-    /// Paramètres LOD/relief équivalents (CPU).
+    /// Paramètres du générateur (ce qui impose de régénérer la grille de structure CPU).
+    pub fn terrain_params(&self) -> terrain::TerrainParams {
+        terrain::TerrainParams {
+            seed: self.seed,
+            water_fraction: self.water_fraction,
+            mountain_amount: self.mountain_amount,
+        }
+    }
+
+    /// Mètres par fraction de R (R × exagération).
+    pub fn height_scale_m(&self) -> f64 {
+        self.radius_km * 1_000.0 * f64::from(self.relief_exaggeration)
+    }
+
+    /// Paramètres LOD équivalents (CPU).
     pub fn lod_params(&self) -> lod::LodParams {
         let radius_m = self.radius_km * 1_000.0;
         lod::LodParams {
             radius_m,
-            relief: noise::ReliefParams::for_planet(
-                self.seed,
-                radius_m,
-                f64::from(self.relief_exaggeration),
-            ),
             lod_factor: f64::from(self.lod_factor),
             max_level: self.max_level.min(cube::MAX_LEVEL_LIMIT),
             ..lod::LodParams::default()
         }
     }
+}
+
+fn palette_of(p: &tess_world::Palette) -> [[f32; 3]; 7] {
+    [
+        p.deep_water,
+        p.shallow_water,
+        p.beach,
+        p.lowland,
+        p.highland,
+        p.rock,
+        p.snow,
+    ]
 }
 
 /// Statistiques de sélection relues du GPU (avec quelques images de retard).
@@ -96,6 +133,8 @@ pub struct PlanetStats {
     pub area_fraction: f64,
     /// Altitude de la caméra au-dessus du relief (m), calculée sur CPU.
     pub camera_altitude_m: f64,
+    /// Dernière génération : grille de structure CPU (ms) et statistiques du relief.
+    pub generation: Option<terrain::GenerationStats>,
 }
 
 /// État partagé entre le panneau egui et la feature.
@@ -103,14 +142,34 @@ pub struct PlanetStats {
 pub struct PlanetControls {
     pub settings: PlanetSettings,
     pub stats: PlanetStats,
+    /// Relief CPU courant (conservé entre reconstructions du graphe).
+    pub terrain: Option<Arc<terrain::Terrain>>,
+}
+
+impl PlanetControls {
+    /// Relief CPU des réglages courants (régénéré si graine, mer ou montagnes changent).
+    pub fn current_terrain(&mut self) -> Arc<terrain::Terrain> {
+        let params = self.settings.terrain_params();
+        match &self.terrain {
+            Some(t) if t.params == params => t.clone(),
+            _ => {
+                let t = Arc::new(terrain::Terrain::generate(params));
+                self.stats.generation = Some(t.stats);
+                self.terrain = Some(t.clone());
+                t
+            }
+        }
+    }
 }
 
 pub type SharedPlanetControls = Arc<Mutex<PlanetControls>>;
 
-/// Fournisseur de surface P1 : relief entièrement procédural, pas de streaming de tuiles.
+/// Fournisseur de surface P1 : relief généré (CPU, miroir de la cubemap GPU), pas de streaming de tuiles.
 #[derive(Clone, Debug)]
 pub struct ProceduralSurface {
-    pub params: lod::LodParams,
+    pub terrain: Arc<terrain::Terrain>,
+    /// Mètres par fraction de R (R × exagération).
+    pub height_scale_m: f64,
 }
 
 impl PlanetSurfaceProvider for ProceduralSurface {
@@ -120,6 +179,7 @@ impl PlanetSurfaceProvider for ProceduralSurface {
     }
 
     fn height_at(&self, dir: DVec3) -> f64 {
-        lod::height_at(dir, &self.params.relief)
+        // Altitude brute (fond marin compris) ; écart au GPU ≤ 5·10⁻⁶ R (test gpu_terrain).
+        f64::from(self.terrain.height_frac(dir.normalize().as_vec3())) * self.height_scale_m
     }
 }

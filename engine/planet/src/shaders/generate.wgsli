@@ -12,17 +12,19 @@
 const STRUCTURE_CELLS: u32 = 384u;
 const APRON: u32 = 2u;
 const STRUCTURE_SIDE: u32 = 389u;
-const BEACH_WIDTH: f32 = 0.01;
+const BEACH_WIDTH: f32 = 0.014;
 const BEACH_HEIGHT: f32 = 0.002;
-const STEP_WIDTH: f32 = 0.007;
-const STEP_HEIGHT: f32 = 0.0045;
-const RELIEF_FADE: f32 = 0.035;
+const STEP_WIDTH: f32 = 0.014;
+const STEP_HEIGHT: f32 = 0.003;
+const RELIEF_FADE: f32 = 0.055;
 const SHELF_RAMP: f32 = 0.006;
 const SHELF_DEPTH: f32 = 0.0035;
 const SHELF_WIDTH: f32 = 0.022;
 const DROP_WIDTH: f32 = 0.025;
-const HILL_HEIGHT: f32 = 0.006;
-const HILL_FREQUENCY: f32 = 8.0;
+const HILL_HEIGHT: f32 = 0.004;
+const HILL_FREQUENCY: f32 = 7.0;
+const LUMP_AMOUNT: f32 = 0.3;
+const LUMP_FREQUENCY: f32 = 14.0;
 
 fn bspline_weights(f: f32) -> vec4<f32> {
     let g = 1.0 - f;
@@ -68,16 +70,23 @@ fn smooth01(x: f32) -> f32 {
 fn hill_noise(dir: vec3<f32>) -> f32 {
     let seed = planet.hill_seed;
     let n = gradient_noise(dir * HILL_FREQUENCY, seed)
-        + 0.35 * gradient_noise(dir * (HILL_FREQUENCY * 2.0), seed ^ 0x5BD1E995u);
-    return HILL_HEIGHT * smooth01(0.35 + 1.3 * n);
+        + 0.2 * gradient_noise(dir * (HILL_FREQUENCY * 2.0), seed ^ 0x5BD1E995u);
+    return HILL_HEIGHT * smooth01(0.15 + 1.2 * n);
+}
+
+fn lump_noise(dir: vec3<f32>) -> f32 {
+    let seed = planet.hill_seed;
+    let n = gradient_noise(dir * LUMP_FREQUENCY, seed ^ 0x1B873593u)
+        + 0.25 * gradient_noise(dir * (LUMP_FREQUENCY * 2.1), seed ^ 0xCC9E2D51u);
+    return clamp(n * 1.2, -1.0, 1.0);
 }
 
 fn shape_height(coast: f32, relief: f32, depth: f32, hills: f32) -> f32 {
     if coast >= 0.0 {
-        let beach = BEACH_HEIGHT * smooth01(coast / BEACH_WIDTH);
-        let step = STEP_HEIGHT * smooth01((coast - BEACH_WIDTH) / STEP_WIDTH);
-        let fade = smooth01((coast - BEACH_WIDTH) / RELIEF_FADE);
-        return beach + step + fade * (relief + hills);
+        let t = clamp(coast / (BEACH_WIDTH + STEP_WIDTH), 0.0, 1.0);
+        let shore = (BEACH_HEIGHT + STEP_HEIGHT) * t * t * (3.0 - 2.0 * t);
+        let fade = smooth01((coast - 0.5 * BEACH_WIDTH) / RELIEF_FADE);
+        return shore + fade * (relief + hills);
     }
     let c = -coast;
     let shelf = SHELF_DEPTH * smooth01(c / SHELF_RAMP);
@@ -89,7 +98,9 @@ fn shape_height(coast: f32, relief: f32, depth: f32, hills: f32) -> f32 {
 fn terrain_height(dir: vec3<f32>) -> f32 {
     let p = dir_to_face_uv(dir);
     let s = structure_sample(p.face, p.uv, 0u);
-    return shape_height(s.x, s.y, s.z, hill_noise(dir));
+    // s.y : altitude absolue moins niveau de la mer (signée) ; s.w : masque de montagne.
+    let relief = max(s.y, 0.0) * (1.0 + LUMP_AMOUNT * s.w * lump_noise(dir));
+    return shape_height(s.x, relief, max(-s.y, 0.0), hill_noise(dir));
 }
 
 @compute @workgroup_size(8, 8, 1)

@@ -1,87 +1,10 @@
-//! Relief provisoire T1.1 : fBm doux (peu d'octaves, basses fréquences) de bruit de gradient 3D sur la sphère
-//! unité. Amplitude en fraction du rayon (ADR-005 : planètes-jouets, formes rondes, pas de bruit ridged).
-//!
-//! Miroir CPU, en f32, des fonctions de `shaders/common.wgsl` (mêmes opérations, même ordre). Le relief stylisé
-//! (warping, percentile du niveau de la mer, remappage) est T1.2.
+//! Bruit de gradient 3D (Perlin amélioré, hash PCG), miroir CPU en f32 de `shaders/common.wgsl` (mêmes
+//! opérations, même ordre) : utilisé par le générateur (`terrain`) et par le détail de collines sur GPU.
 use glam::Vec3;
 
 /// Constante de Lipschitz conservatrice d'une octave de bruit (par unité de coordonnée de bruit).
 /// Pente mesurée ≈ 2,8 sur 10⁶ échantillons (test `lipschitz_bound_holds`), marge ×1,6 au moins.
 pub const NOISE_LIPSCHITZ: f32 = 5.0;
-
-/// Paramètres du relief provisoire.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ReliefParams {
-    /// Graine 32 bits du domaine `"detail"`.
-    pub seed: u32,
-    /// Amplitude maximale (m) : la hauteur reste dans `[−amplitude, +amplitude]`.
-    pub amplitude_m: f32,
-    /// Fréquence de la première octave (cycles par rayon).
-    pub base_frequency: f32,
-    /// Rapport d'amplitude entre deux octaves successives.
-    pub gain: f32,
-    /// Nombre d'octaves (fréquence doublée à chaque octave).
-    pub octaves: u32,
-}
-
-/// Amplitude du relief provisoire en fraction du rayon (ADR-005 : terres ≈ 0,03 R).
-pub const RELIEF_AMPLITUDE_FRACTION: f64 = 0.03;
-
-impl Default for ReliefParams {
-    fn default() -> Self {
-        Self {
-            seed: 0,
-            amplitude_m: (RELIEF_AMPLITUDE_FRACTION * crate::DEFAULT_RADIUS_KM * 1_000.0) as f32,
-            base_frequency: 1.5,
-            gain: 0.5,
-            octaves: 6,
-        }
-    }
-}
-
-impl ReliefParams {
-    /// Construit les paramètres à partir de la graine planète (sous-graine `"detail"` via `tess-core`).
-    pub fn from_seed(seed: u64) -> Self {
-        Self {
-            seed: tess_core::xxhash64(b"detail", seed) as u32,
-            ..Self::default()
-        }
-    }
-
-    /// Relief proportionné au rayon : amplitude = `RELIEF_AMPLITUDE_FRACTION · R · exaggeration`.
-    pub fn for_planet(seed: u64, radius_m: f64, exaggeration: f64) -> Self {
-        Self {
-            amplitude_m: (RELIEF_AMPLITUDE_FRACTION * radius_m * exaggeration) as f32,
-            ..Self::from_seed(seed)
-        }
-    }
-
-    /// Somme des poids des octaves (normalisation).
-    pub fn weight_sum(&self) -> f32 {
-        let mut weight = 1.0;
-        let mut sum = 0.0;
-        for _ in 0..self.octaves {
-            sum += weight;
-            weight *= self.gain;
-        }
-        sum
-    }
-
-    /// Majorant de `|h(p) − h(q)|` pour `|p − q| ≤ chord` (directions unitaires) : somme sur les octaves de
-    /// `amplitude_i · min(2, L·f_i·chord)`.
-    pub fn variation_bound(&self, chord: f32) -> f32 {
-        let norm = self.amplitude_m / self.weight_sum();
-        let mut weight = 1.0;
-        let mut frequency = self.base_frequency;
-        let mut bound = 0.0;
-        for _ in 0..self.octaves {
-            bound += norm * weight * (NOISE_LIPSCHITZ * frequency * chord).min(2.0);
-            weight *= self.gain;
-            frequency *= 2.0;
-        }
-        bound
-    }
-}
 
 /// Hash PCG (variante RXS-M-XS 32 bits), identique au WGSL.
 pub fn pcg_hash(value: u32) -> u32 {
@@ -144,21 +67,6 @@ pub fn gradient_noise(p: Vec3, seed: u32) -> f32 {
     lerp(y0, y1, w).clamp(-1.0, 1.0)
 }
 
-/// Altitude (m) au-dessus du rayon nominal dans la direction unitaire `dir`.
-pub fn height(dir: Vec3, params: &ReliefParams) -> f32 {
-    let mut weight = 1.0;
-    let mut frequency = params.base_frequency;
-    let mut sum = 0.0;
-    let mut seed = params.seed;
-    for _ in 0..params.octaves {
-        sum += weight * gradient_noise(dir * frequency, seed);
-        weight *= params.gain;
-        frequency *= 2.0;
-        seed = seed.wrapping_add(0x9E37_79B9);
-    }
-    params.amplitude_m * sum / params.weight_sum()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,33 +110,6 @@ mod tests {
         assert!(
             worst * 1.6 <= NOISE_LIPSCHITZ,
             "pente maximale mesurée {worst}"
-        );
-    }
-
-    #[test]
-    fn height_stays_within_amplitude_and_variation_bound() {
-        let params = ReliefParams::from_seed(42);
-        let chord = 0.01;
-        let bound = params.variation_bound(chord);
-        for dir in pseudo_random_dirs(5_000) {
-            let h = height(dir, &params);
-            assert!(h.abs() <= params.amplitude_m);
-            let other = (dir + dir.any_orthonormal_vector() * chord * 0.99).normalize();
-            let real_chord = (other - dir).length();
-            assert!(real_chord <= chord);
-            assert!((height(other, &params) - h).abs() <= bound);
-        }
-    }
-
-    #[test]
-    fn seed_derivation_is_stable() {
-        assert_eq!(
-            ReliefParams::from_seed(1).seed,
-            ReliefParams::from_seed(1).seed
-        );
-        assert_ne!(
-            ReliefParams::from_seed(1).seed,
-            ReliefParams::from_seed(2).seed
         );
     }
 }

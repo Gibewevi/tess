@@ -2578,6 +2578,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "naga",
+ "pollster",
  "tess-core",
  "tess-gpu",
  "tess-render",

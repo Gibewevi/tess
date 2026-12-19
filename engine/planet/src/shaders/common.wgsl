@@ -17,7 +17,7 @@ struct PlanetUniforms {
     max_level: u32,
     node_capacity: u32,
     tile_capacity: u32,
-    preview: u32,
+    _reserved: u32,
     hill_seed: u32,
     // 1 : la mer est rendue comme une surface plate au niveau 0 (en attendant l'océan, A5).
     flat_ocean: u32,
