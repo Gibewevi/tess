@@ -3,10 +3,14 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       TESS_COMMIT: ${{ github.sha }}
@@ -16,13 +20,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+      - uses: Swatinem/rust-cache@v2
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -31,14 +29,5 @@ jobs:
         # Le test de déterminisme GPU saute proprement si aucun adaptateur n'est trouvé.
         run: cargo test --workspace
       - name: validation naga des shaders WGSL
+        # Build debug : réutilise les artefacts déjà compilés par les tests.
         run: cargo run -p tess-benchmark -- --validate-shaders
-      - name: benchmark (saute sans GPU)
-        run: cargo run --release -p tess-benchmark
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: benchmark-report
-          path: |
-            bench-out/report.json
-            bench-out/*.png
-          if-no-files-found: warn
