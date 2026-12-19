@@ -70,9 +70,38 @@ pub enum PlanetFamily {
 /// Paramètres climatiques v0, réservés aux extensions.
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ClimateParams {}
-/// Paramètres atmosphériques v0, réservés aux extensions.
-#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct AtmosphereParams {}
+/// Paramètres atmosphériques du descripteur v1.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AtmosphereParams {
+    pub density: f32,
+    pub scale_height_km: f32,
+    pub rayleigh_tint: [f32; 3],
+    pub haze: f32,
+    pub ozone: f32,
+    pub thickness_km: f32,
+}
+impl Default for AtmosphereParams {
+    fn default() -> Self {
+        Self {
+            density: 1.0,
+            scale_height_km: 8.0,
+            rayleigh_tint: [1.0, 1.0, 1.0],
+            haze: 0.2,
+            ozone: 1.0,
+            thickness_km: 100.0,
+        }
+    }
+}
+impl AtmosphereParams {
+    /// Ramène les paramètres numériques aux plages de sécurité du cahier §6.10.
+    pub fn clamp_to_ranges(&mut self) {
+        self.density = self.density.clamp(0.0, 10.0);
+        self.scale_height_km = self.scale_height_km.clamp(2.0, 30.0);
+        self.haze = self.haze.clamp(0.0, 1.0);
+        self.ozone = self.ozone.clamp(0.0, 2.0);
+    }
+}
 /// Paramètres de nuages v0, réservés aux extensions.
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CloudParams {}
@@ -85,9 +114,54 @@ pub struct OceanParams {}
 /// Paramètres de civilisation v0, réservés aux extensions.
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CivParams {}
-/// Paramètres artistiques v0, réservés aux extensions.
-#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ArtParams {}
+/// Palette d'illustration en couleurs linéaires.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Palette {
+    pub deep_water: [f32; 3],
+    pub shallow_water: [f32; 3],
+    pub beach: [f32; 3],
+    pub lowland: [f32; 3],
+    pub highland: [f32; 3],
+    pub rock: [f32; 3],
+    pub snow: [f32; 3],
+}
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            deep_water: [0.015, 0.045, 0.16],
+            shallow_water: [0.08, 0.35, 0.48],
+            beach: [0.76, 0.62, 0.38],
+            lowland: [0.20, 0.42, 0.18],
+            highland: [0.43, 0.39, 0.25],
+            rock: [0.38, 0.34, 0.31],
+            snow: [0.88, 0.92, 1.0],
+        }
+    }
+}
+/// Paramètres artistiques du descripteur v1.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ArtParams {
+    pub palette: Palette,
+    pub relief_exaggeration: f32,
+    pub roundness: f32,
+    pub coast_rim: f32,
+    pub coast_smoothing_km: f32,
+    pub rim_strength: f32,
+}
+impl Default for ArtParams {
+    fn default() -> Self {
+        Self {
+            palette: Palette::default(),
+            relief_exaggeration: 4.0,
+            roundness: 0.6,
+            coast_rim: 0.5,
+            coast_smoothing_km: 30.0,
+            rim_strength: 1.0,
+        }
+    }
+}
 /// Position galactique composée d'un secteur entier et d'un décalage local en mètres.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GalacticPosition {
@@ -108,6 +182,7 @@ impl GalacticPosition {
 /// Descripteur sérialisable d'une planète, version 0.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PlanetDescriptor {
+    #[serde(default = "descriptor_version")]
     pub version: u32,
     pub id: PlanetId,
     pub seed: u64,
@@ -119,13 +194,18 @@ pub struct PlanetDescriptor {
     pub water_fraction: f32,
     pub mountain_amount: f32,
     pub climate: ClimateParams,
+    #[serde(default)]
     pub atmosphere: AtmosphereParams,
     pub clouds: CloudParams,
     pub weather: WeatherParams,
     pub ocean: OceanParams,
     pub civilization: Option<CivParams>,
+    #[serde(default)]
     pub art: ArtParams,
     pub star: StarLight,
+}
+fn descriptor_version() -> u32 {
+    1
 }
 /// Clé d'une tuile de surface planétaire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -219,5 +299,62 @@ mod tests {
         let q = planet_fixed_rotation(23., 86400., 86400.);
         assert!(q.abs_diff_eq(DQuat::IDENTITY, 1e-12));
         assert_eq!(derive_id(7, 1), derive_id(7, 1));
+    }
+
+    #[test]
+    fn v1_defaults_and_version() {
+        let art = ArtParams::default();
+        assert_eq!(art.relief_exaggeration, 4.0);
+        assert_eq!(art.roundness, 0.6);
+        assert_eq!(art.coast_rim, 0.5);
+        assert_eq!(art.coast_smoothing_km, 30.0);
+        assert_eq!(art.rim_strength, 1.0);
+        assert_eq!(
+            AtmosphereParams::default(),
+            AtmosphereParams {
+                density: 1.0,
+                scale_height_km: 8.0,
+                rayleigh_tint: [1.0; 3],
+                haze: 0.2,
+                ozone: 1.0,
+                thickness_km: 100.0
+            }
+        );
+        assert_eq!(descriptor_version(), 1);
+    }
+
+    #[test]
+    fn v1_ron_round_trip_with_new_fields() {
+        let art = ArtParams::default();
+        let ron = ron::to_string(&art).unwrap();
+        assert_eq!(ron::from_str::<ArtParams>(&ron).unwrap(), art);
+        let atmosphere = AtmosphereParams::default();
+        let ron = ron::to_string(&atmosphere).unwrap();
+        assert_eq!(ron::from_str::<AtmosphereParams>(&ron).unwrap(), atmosphere);
+    }
+
+    #[test]
+    fn v0_empty_structs_load_with_v1_defaults() {
+        let legacy = r#"(version:0,id:PlanetId(1),seed:9,family:Temperee,radius_km:6371.0,axial_tilt_deg:23.4,day_length_s:86400.0,sea_level:0.0,water_fraction:0.7,mountain_amount:0.2,climate:(),atmosphere:(),clouds:(),weather:(),ocean:(),civilization:None,art:(),star:(direction:(0.0,1.0,0.0),illuminance_lux:1.0,temperature_k:5778.0))"#;
+        let descriptor = ron::from_str::<PlanetDescriptor>(legacy).unwrap();
+        assert_eq!(descriptor.version, 0);
+        assert_eq!(descriptor.atmosphere, AtmosphereParams::default());
+        assert_eq!(descriptor.art, ArtParams::default());
+    }
+
+    #[test]
+    fn atmosphere_values_are_clamped() {
+        let mut params = AtmosphereParams {
+            density: -1.0,
+            scale_height_km: 99.0,
+            haze: -2.0,
+            ozone: 5.0,
+            ..Default::default()
+        };
+        params.clamp_to_ranges();
+        assert_eq!(params.density, 0.0);
+        assert_eq!(params.scale_height_km, 30.0);
+        assert_eq!(params.haze, 0.0);
+        assert_eq!(params.ozone, 2.0);
     }
 }

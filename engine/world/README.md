@@ -7,7 +7,9 @@ Rôle : types partagés de coordonnées, caméra et description de planète (ADR
 - `CameraState` : `view_rotation()` sans translation, `proj_reverse_z(aspect)` (reverse-Z, lointain infini, RH),
   `to_camera_relative(p)` f64 → f32.
 - `GalacticPosition` (secteur `[i64; 3]` + décalage f64) et `relative_to_sector`.
-- `StarLight`, `PlanetFamily`, `PlanetDescriptor` v0 (sous-structures vides `Default`), sérialisable RON.
+- `StarLight`, `PlanetFamily`, `PlanetDescriptor` v1 sérialisable en RON. `ArtParams`, `Palette` et `AtmosphereParams`
+  ont des défauts illustratifs/Terre et les anciens champs RON absents se chargent avec `#[serde(default)]`.
+- `AtmosphereParams::clamp_to_ranges()` borne densité (0–10), hauteur (2–30 km), brume (0–1) et ozone (0–2), selon §6.10.
 - `TileKey`, `TileHandle`, trait `PlanetSurfaceProvider` (implémenté par `engine/planet` en P1).
 - `planet_fixed_rotation(tilt, t, day_length)` : rotation propre autour de l'axe incliné.
 
