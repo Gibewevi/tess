@@ -9,3 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pollster = { workspace = true }
+tess-core = { workspace = true }
+tess-gpu = { workspace = true }
+tracing = { workspace = true }
+winit = { workspace = true }
+wgpu = { workspace = true }
