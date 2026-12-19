@@ -12,7 +12,7 @@ Max 6 agents qui codent en parallèle.
 | T0.1 | Fenêtre + device + swapchain + core | A1 | Codex / 3→4 | ADR-001/003 | ✅ Fusionné (3 itérations, effort relevé) |
 | T0.3 | IDs et coordonnées | A7 | Codex / 2 | ADR-002/003 | ✅ Fusionné (1 itération de revue) |
 | T0.2 | Render graph minimal (+ reliquats T0.1) | A1 | Codex / 4 | T0.1 | ✅ Fusionné (1er essai) |
-| T0.5 | Viewer minimal | A8 | Codex / 2 | T0.1, T0.2, T0.3 | 🔄 En cours |
+| T0.5 | Viewer minimal | A8 | Codex → **réattribué à Claude** (revue par Codex) | T0.1, T0.2, T0.3 | 🔄 En cours |
 | T0.4 | CI + capture déterministe | A9 | Claude (après 3 échecs Codex), revue Codex | T0.2 | ✅ Fusionné |
 
 ## Prochain jalon (P1) et points ouverts
@@ -33,3 +33,4 @@ triangle + capture déterministe + rapport de perf.
 - 2026-12-19 : T0.2 fusionné du premier coup (Vulkan 0,116 ms, DX12 0,079 ms). ADR-003 amendé (recompilation à chaque changement de configuration), serde_json autorisé (ADR-001). T0.4 (A9) et T0.5 (A8) lancés en parallèle.
 - 2026-12-19 : T0.4 : 3 arrêts prématurés de Codex (API wgpu devinée, arrêt après lecture) → réattribué à Claude pour l'implémentation (§11.3), revue croisée par Codex. T0.5 (A8) relancé seul sur Codex.
 - 2026-12-19 : T0.4 fusionné (hash identique 130831a8836a6d19 en Vulkan et DX12 ; 0,081 ms GPU/image). Cause probable des arrêts Codex : verrou global du cache Cargo quand un autre agent compile → une seule compilation à la fois.
+- 2026-12-19 : T0.5 : 3 arrêts prématurés de Codex, dont un seul en exécution → réattribué à Claude. Bilan P0 Codex : T0.3 et T0.2 réussis, T0.1 en 3 essais, T0.4 et T0.5 réattribués. À examiner en rétrospective (répartition des modèles, §11.3).
