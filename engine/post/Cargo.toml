@@ -1,0 +1,20 @@
+[package]
+name = "tess-post"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+glam = { workspace = true }
+tess-render = { workspace = true }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }
+pollster = { workspace = true }
+tess-world = { workspace = true }
